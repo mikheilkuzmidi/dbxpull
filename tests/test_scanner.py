@@ -113,7 +113,7 @@ def test_progress_and_totals_for_filtered_pages(capsys):
     )
     assert (len(files), deps, other) == (198, 1, 1)
     output = capsys.readouterr().out
-    assert "392.00 B" in output and "792.00 B" in output
+    assert "392 B" in output and "792 B" in output
 
 
 def test_scan_does_not_echo_error_payload():

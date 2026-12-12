@@ -257,7 +257,7 @@ def test_cli_download_resume_and_repair(server, tmp_path):
     corrupt.write_bytes(edited)
     third = run_cli(server, tmp_path)
     assert third.returncode == 0, third.stdout + third.stderr
-    assert "Local copies saved: 1" in third.stdout
+    assert "kept your version as hello.txt.local-" in third.stdout
     saved, = corrupt.parent.glob("hello.txt.local-*")
     assert saved.read_bytes() == edited
     assert server.downloads["/docs/hello.txt"] == 2
@@ -283,7 +283,7 @@ def test_cli_corruption_is_failure_and_preserves_previous_copy(server, tmp_path)
     dest.write_bytes(b"previous copy")
     result = run_cli(server, tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "BACKUP INCOMPLETE" in result.stdout
+    assert "Backup incomplete" in result.stdout
     assert "All selected files match" not in result.stdout
     assert dest.read_bytes() == b"previous copy"
     assert not list(dest.parent.glob(".dbxpull-*.part"))
@@ -304,7 +304,7 @@ def test_cli_cannot_report_success_for_incomplete_or_unverifiable_scan(server, t
 def test_cli_dry_run_does_not_claim_verified_downloads(server, tmp_path):
     result = run_cli(server, tmp_path, dry=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "DRY RUN COMPLETE" in result.stdout
+    assert "Dry run complete" in result.stdout
     assert "No files were downloaded" in result.stdout
     assert "All selected files match" not in result.stdout
     assert not server.downloads
@@ -314,7 +314,7 @@ def test_cli_dry_run_does_not_claim_verified_downloads(server, tmp_path):
 def test_cli_limit_returns_incomplete_status(server, tmp_path):
     result = run_cli(server, tmp_path, limit="0.000000001")
     assert result.returncode == 2, result.stdout + result.stderr
-    assert "BACKUP INCOMPLETE" in result.stdout
+    assert "Backup incomplete" in result.stdout
     assert "Run limit reached" in result.stdout
     assert "All selected files match" not in result.stdout
 
@@ -343,7 +343,7 @@ def test_cli_interrupt_then_resume(server, tmp_path):
             stdout = output.read()
             assert result == 130, stdout
             root = tmp_path / "destination"
-            assert "BACKUP INTERRUPTED" in stdout
+            assert "Backup interrupted" in stdout
             assert not (root / "large.bin").exists()
             assert not list(root.rglob(".dbxpull-*.part"))
         finally:
