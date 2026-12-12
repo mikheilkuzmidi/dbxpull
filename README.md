@@ -5,9 +5,9 @@
 
 Download a Dropbox folder or a whole account to a local or external drive. dbxpull downloads in parallel, reads files back from disk and checks their Dropbox content hashes. Run it again to skip verified matches.
 
-![Six files downloaded, six skipped on resume, then one downloaded after a one-byte local edit](docs/dbxpull.gif)
+![Interactive dbxpull run showing the option to keep a local copy, download progress and the verification summary](docs/dbxpull.gif?v=784e661b)
 
-The recording uses the CLI and Dropbox SDK against a local HTTP server with six selected test files. The second run downloads nothing. Changing `h` to `H` leaves `hello.txt` at 13 bytes. The third run detects the hash mismatch, saves the edited copy and downloads just that file. All six destination files verify.
+This interactive run uses the Dropbox SDK with a local HTTP test server. Choosing **Keep a local copy** preserves the edited `sales.csv`. dbxpull downloads only that file, skips five matching files and verifies all six destination files.
 
 ## Installation
 
