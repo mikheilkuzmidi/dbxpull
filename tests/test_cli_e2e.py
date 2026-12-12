@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,7 +19,16 @@ from tests.test_integrity import reference_hash
 # Only the HTTP destination is redirected. CLI, OAuth, SDK serialization,
 # scanner, filters, concurrency, streaming, verification and exit codes are real.
 RUNNER = """
-import os, runpy
+import os, runpy, sys
+
+# Fail closed even if a future SDK bypasses requests or follows a redirect.
+def loopback_only(event, args):
+    if event == 'socket.connect' and args[1][0] != '127.0.0.1':
+        raise AssertionError('Unexpected network connection')
+    if event == 'socket.getaddrinfo' and args[0] != '127.0.0.1':
+        raise AssertionError('Unexpected network lookup')
+
+sys.addaudithook(loopback_only)
 from urllib.parse import urlsplit
 from requests.sessions import Session
 original_send = Session.send
@@ -32,6 +42,20 @@ def local_send(self, request, **kwargs):
     return original_send(self, request, **kwargs)
 
 Session.send = local_send
+if os.environ.get('TEST_INTERRUPT') == '1':
+    import signal
+    from pathlib import Path
+    register = signal.signal
+
+    def observe(signum, handler):
+        if signum != signal.SIGINT or not callable(handler):
+            return register(signum, handler)
+        def observed(*args):
+            handler(*args)
+            Path('signal-handled').touch()
+        return register(signum, observed)
+
+    signal.signal = observe
 runpy.run_module('dbxpull', run_name='__main__')
 """
 
@@ -174,15 +198,18 @@ def server():
     thread = Thread(target=instance.serve_forever, daemon=True)
     thread.start()
     yield instance
+    instance.release_transfer.set()
     instance.shutdown()
     instance.server_close()
     thread.join(timeout=5)
+    assert not thread.is_alive()
     assert not instance.errors
 
 
 def cli_env(server, tmp_path, limit="0"):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DROPBOX_")}
     env.update({
+        "NO_PROXY": "*", "no_proxy": "*",
         "TEST_SERVER": f"http://127.0.0.1:{server.server_port}",
         "DROPBOX_APP_KEY": "test-key", "DROPBOX_APP_SECRET": "test-secret",
         "DROPBOX_REFRESH_TOKEN": "test-refresh",
@@ -190,13 +217,15 @@ def cli_env(server, tmp_path, limit="0"):
         "DROPBOX_MAX_RETRIES": "2", "DROPBOX_MAX_GB_PER_RUN": limit,
         "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
     })
+    if server.mode == "interrupt":
+        env["TEST_INTERRUPT"] = "1"
     return env
 
 
-def run_cli(server, tmp_path, dry=False, limit="0"):
+def run_cli(server, tmp_path, dry=False, limit="0", args=()):
     return subprocess.run(
-        [sys.executable, "-c", RUNNER], cwd=tmp_path, env=cli_env(server, tmp_path, limit),
-        input=f"y\nn\n{'y' if dry else 'n'}\ny\ny\n", text=True,
+        [sys.executable, "-c", RUNNER, *args], cwd=tmp_path, env=cli_env(server, tmp_path, limit),
+        input=f"y\nn\n{'y' if dry else 'n'}\n1\ny\ny\n", text=True,
         capture_output=True, timeout=30,
     )
 
@@ -224,9 +253,13 @@ def test_cli_download_resume_and_repair(server, tmp_path):
     assert second.returncode == 0, second.stdout + second.stderr
     assert server.downloads == before  # Resume does no network downloads.
     corrupt = tmp_path / "destination/docs/hello.txt"
-    corrupt.write_bytes(b"x" * corrupt.stat().st_size)
+    edited = b"H" + corrupt.read_bytes()[1:]
+    corrupt.write_bytes(edited)
     third = run_cli(server, tmp_path)
     assert third.returncode == 0, third.stdout + third.stderr
+    assert "Local copies saved: 1" in third.stdout
+    saved, = corrupt.parent.glob("hello.txt.local-*")
+    assert saved.read_bytes() == edited
     assert server.downloads["/docs/hello.txt"] == 2
     assert sum(server.downloads.values()) == 7
     assert_files(server, tmp_path)
@@ -289,29 +322,76 @@ def test_cli_limit_returns_incomplete_status(server, tmp_path):
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal delivery test")
 def test_cli_interrupt_then_resume(server, tmp_path):
     server.mode = "interrupt"
-    process = subprocess.Popen(
-        [sys.executable, "-c", RUNNER], cwd=tmp_path, env=cli_env(server, tmp_path),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    try:
-        process.stdin.write("y\nn\nn\ny\ny\n")
-        process.stdin.close()
-        process.stdin = None
-        assert server.transfer_started.wait(10), "CLI never started the large transfer"
-        process.send_signal(signal.SIGINT)
-        server.release_transfer.set()
-        stdout, stderr = process.communicate(timeout=15)
-        assert process.returncode == 130, stdout + stderr
-        root = tmp_path / "destination"
-        assert "BACKUP INTERRUPTED" in stdout
-        assert not (root / "large.bin").exists()
-        assert not list(root.rglob(".dbxpull-*.part"))
-    finally:
-        server.release_transfer.set()
-        if process.poll() is None:
-            process.kill()
-            process.communicate()
+    # File-backed output cannot fill a pipe while the parent waits for the server.
+    with (tmp_path / "capture").open("w+") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-c", RUNNER],
+            cwd=tmp_path, env=cli_env(server, tmp_path),
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+        )
+        try:
+            assert server.transfer_started.wait(10), "CLI never started the large transfer"
+            process.send_signal(signal.SIGINT)
+            # Do not let a fast loopback transfer race ahead of signal delivery.
+            deadline = time.monotonic() + 5
+            while not (tmp_path / "signal-handled").exists():
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            server.release_transfer.set()
+            result = process.wait(timeout=15)
+            output.seek(0)
+            stdout = output.read()
+            assert result == 130, stdout
+            root = tmp_path / "destination"
+            assert "BACKUP INTERRUPTED" in stdout
+            assert not (root / "large.bin").exists()
+            assert not list(root.rglob(".dbxpull-*.part"))
+        finally:
+            server.release_transfer.set()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
     server.mode = "normal"
     result = run_cli(server, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert_files(server, tmp_path)
+
+@pytest.mark.parametrize("policy", ["keep", "replace"])
+def test_unattended_conflict_and_preview(server, tmp_path, policy):
+    dest = tmp_path / "destination/docs/hello.txt"
+    dest.parent.mkdir(parents=True)
+    edited = b"Hello Dropbox"
+    dest.write_bytes(edited)
+    args = ["pull", "-y", "--conflict", policy]
+    result = run_cli(server, tmp_path, args=[*args, "--dry-run"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Would download: 6" in result.stdout and f"Conflicts: 1 ({policy})" in result.stdout
+    assert not server.downloads and list(dest.parent.iterdir()) == [dest]
+    assert dest.read_bytes() == edited
+
+    result = run_cli(server, tmp_path, args=args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Verified 6/6" in result.stdout and "Hash mismatch" in result.stdout
+    assert_files(server, tmp_path)
+    backups = [path.read_bytes() for path in dest.parent.glob("hello.txt.local-*")]
+    assert backups == ([edited] if policy == "keep" else [])
+    log = (tmp_path / "dbxpull.log").read_text()
+    for secret in ("test-secret", "test-access", "test-refresh"):
+        assert secret not in result.stdout + result.stderr + log
+
+def test_legacy_access_token_with_local_config(server, tmp_path):
+    env = cli_env(server, tmp_path)
+    for key in list(env):
+        if key.startswith("DROPBOX_"):
+            del env[key]
+    (tmp_path / ".env").write_text(
+        "DROPBOX_ACCESS_TOKEN=test-access\nDROPBOX_BACKUP_DEST=destination\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", RUNNER, "pull", "-y"], cwd=tmp_path, env=env,
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test-access" not in result.stdout + result.stderr + (tmp_path / "dbxpull.log").read_text()
+    assert server.calls["/oauth2/token"] == 0
     assert_files(server, tmp_path)

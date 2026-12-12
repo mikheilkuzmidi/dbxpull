@@ -1,0 +1,89 @@
+name: Tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+        include:
+          - os: macos-latest
+            python: '3.12'
+          - os: windows-latest
+            python: '3.12'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pip check
+      - name: Unit tests
+        timeout-minutes: 3
+        run: python -m pytest --ignore=tests/test_cli_e2e.py
+      - name: CLI and SDK over loopback
+        timeout-minutes: 5
+        run: python -m pytest tests/test_cli_e2e.py
+
+  package:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e ".[dev]" build twine
+      - run: python -m pip check
+      - run: python -m ruff check .
+      - run: python -m mypy src/dbxpull
+      - run: python scripts/load_check.py --files 10001
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - name: Install both distributions outside the checkout
+        shell: bash
+        run: |
+          for archive in "$PWD"/dist/*.whl "$PWD"/dist/*.tar.gz; do
+            env_dir="$(mktemp -d)"
+            python -m venv "$env_dir"
+            (
+              cd "$env_dir" || exit 1
+              bin/python -m pip install "$archive"
+              bin/python -m pip check
+              bin/python -c 'import dbxpull, importlib.metadata as m; assert dbxpull.__version__ == m.version("dbxpull")'
+              bin/dbxpull --help
+              bin/dbxpull auth --help
+              bin/python -m dbxpull pull --help
+            )
+          done
+      - name: Pass the checked files to the release job
+        if: github.ref_type == 'tag' && github.event_name == 'push'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 2

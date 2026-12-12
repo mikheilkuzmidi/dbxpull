@@ -165,14 +165,44 @@ def ask_choice(question: str, choices: list[str], default: int = 0) -> int:
 
 def print_summary(
     stats: "DownloadStats", interrupted: bool = False, dry_run: bool = False,
+    *, compact: bool = False, conflict: str = "keep",
 ) -> None:
     """Print the backup summary."""
+    if compact:
+        if stats.copies_saved:
+            print_success(f"Local copies saved: {stats.copies_saved:,}")
+        if stats.copies_replaced:
+            print_warning(f"Replaced without a copy: {stats.copies_replaced:,}")
+        print(
+            f"  {Colors.BOLD}Downloaded {Colors.CYAN}{stats.files_downloaded:,}{Colors.RESET}"
+            f"    {Colors.BOLD}Skipped {Colors.CYAN}{stats.files_skipped_exists:,}{Colors.RESET}"
+        )
+        if dry_run:
+            print_info(f"Would download: {stats.files_planned:,}  Conflicts: "
+                       f"{stats.files_conflicting:,} ({conflict})")
+        if interrupted:
+            print_warning("Interrupted. Run again to continue.")
+        if stats.files_failed:
+            print_error(f"Failed: {stats.files_failed:,}. Check dbxpull.log.")
+        if stats.files_deferred:
+            print_warning(f"Deferred by run limit: {stats.files_deferred:,}")
+        if not interrupted and not stats.files_failed and not stats.files_deferred:
+            if dry_run:
+                print_info("Dry run. No files were downloaded.")
+            else:
+                print_success(
+                    f"{Colors.GREEN}Verified {stats.files_verified:,}/{stats.files_total:,} "
+                    f"content hashes{Colors.RESET}"
+                )
+        return
+
     print("\n" * 3)
 
     if interrupted:
         print_header(f"{Colors.YELLOW}BACKUP INTERRUPTED{Colors.RESET}")
     elif dry_run:
-        print_header("DRY RUN COMPLETE")
+        print_header("DRY RUN INCOMPLETE" if stats.files_failed or stats.files_deferred
+                     else "DRY RUN COMPLETE")
     elif stats.files_failed or stats.files_deferred:
         print_header(f"{Colors.YELLOW}BACKUP INCOMPLETE{Colors.RESET}")
     else:
@@ -196,6 +226,11 @@ def print_summary(
         print(f"    Would download: {stats.files_planned:,} ({human_size(stats.bytes_planned)})")
     if stats.files_deferred:
         print(f"    Deferred (run limit): {stats.files_deferred:,}")
+    if stats.files_conflicting:
+        print(f"    Local differences: {stats.files_conflicting:,} (policy: {conflict})")
+        if not dry_run:
+            print(f"    Local copies saved: {stats.copies_saved:,}")
+            print(f"    Replaced without a copy: {stats.copies_replaced:,}")
     if stats.integrity_failures:
         print(f"    Integrity check failures: {stats.integrity_failures:,}")
     print(f"    {Colors.YELLOW}Filtered:{Colors.RESET}     {stats.files_skipped_filter:,}")

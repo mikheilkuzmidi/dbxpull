@@ -1,6 +1,7 @@
 """Content-hash, stored-file verification and download failure regressions."""
 
 import hashlib
+import os
 from datetime import datetime
 from threading import Event
 from unittest.mock import Mock
@@ -299,3 +300,141 @@ def test_missing_hash_existing_file_is_failure(context, tmp_path):
     assert stats.files_failed == 1
     assert stats.files_verified == stats.files_skipped_exists == 0
     dbx.files_download.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", ["keep", "replace"])
+@pytest.mark.parametrize("start", [None, b"old"])
+def test_edit_during_download_is_never_replaced(context, tmp_path, policy, start):
+    _, dbx, stats, stop, config = context
+    config.conflict = policy
+    dest = tmp_path / "item"
+    if start:
+        dest.write_bytes(start)
+    entry = metadata(path="/item")
+
+    class Edit(Response):
+        def iter_content(self, chunk_size):
+            yield from super().iter_content(chunk_size)
+            dest.write_bytes(b"new")
+
+    dbx.files_download.return_value = entry, Edit(b"correct bytes")
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+    assert stats.files_failed == 1 and stats.files_verified == 0
+    assert dest.read_bytes() == b"new" and list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("where", ["directory", "file", "broken"])
+def test_rejects_links_even_within_destination(context, tmp_path, where):
+    _, dbx, stats, stop, config = context
+    target = tmp_path / "other"
+    target.write_bytes(b"correct bytes")
+    if where == "directory":
+        (tmp_path / "folder").symlink_to(tmp_path, target_is_directory=True)
+    else:
+        (tmp_path / "folder").mkdir()
+        (tmp_path / "folder/other").symlink_to(target if where == "file" else tmp_path / "gone")
+    run_backup(dbx, [metadata(path="/folder/other")], FilterOptions(), stats, stop, config)
+    assert stats.files_failed == 1 and not stats.files_skipped_exists
+    dbx.files_download.assert_not_called()
+    assert target.read_bytes() == b"correct bytes"
+
+
+def test_multiple_local_versions_survive(context, tmp_path):
+    _, dbx, stats, stop, config = context
+    entry = metadata(path="/work.txt")
+    dbx.files_download.return_value = (entry, Response(b"correct bytes"))
+    dest = tmp_path / "work.txt"
+    for version in [b"my first edit", b"my second edit"]:
+        dest.write_bytes(version)
+        run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+        assert dest.read_bytes() == b"correct bytes"
+    assert stats.copies_saved == stats.files_conflicting == 2
+    assert sorted(p.read_bytes() for p in tmp_path.glob("work.txt.local-*")) == [
+        b"my first edit", b"my second edit",
+    ]
+
+
+def test_original_survives_failed_preservation(context, tmp_path, monkeypatch):
+    _, dbx, stats, stop, config = context
+    dest = tmp_path / "work.txt"
+    dest.write_bytes(b"edit")
+    config.max_retries = 1
+    entry = metadata(path="/work.txt")
+    dbx.files_download.return_value = entry, Response(b"correct bytes")
+    monkeypatch.setattr("os.fsync", Mock(side_effect=[None, OSError("disk full")]))
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+    assert stats.files_failed == 1 and not stats.copies_saved
+    assert dest.read_bytes() == b"edit" and list(tmp_path.iterdir()) == [dest]
+
+
+def test_existing_sibling_is_never_overwritten(context, tmp_path, monkeypatch):
+    _, dbx, stats, stop, config = context
+    config.max_retries = 1
+    dest = tmp_path / "item"
+    dest.write_bytes(b"edit")
+    previous = tmp_path / "item.local-taken"
+    previous.write_bytes(b"keep")
+    monkeypatch.setattr("secrets.token_hex", lambda n: "taken")
+    entry = metadata(path="/item")
+    dbx.files_download.return_value = entry, Response(b"correct bytes")
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+    assert stats.files_failed == 1
+    assert dest.read_bytes() == b"edit" and previous.read_bytes() == b"keep"
+
+
+def test_bounded_schedule_cancels_queued_work(context):
+    _, dbx, stats, stop, config = context
+    config.max_concurrent_downloads = 1
+    entries = [metadata(path=f"/file{i}") for i in range(1000)]
+    dbx.files_download.return_value = entries[0], Response(b"correct bytes", stop=stop)
+    run_backup(dbx, entries, FilterOptions(), stats, stop, config)
+    assert stop.is_set() and stats.peak_in_flight <= 2
+    assert dbx.files_download.call_count == 1
+    assert stats.files_processed == stats.active_count == 0
+
+
+def test_failed_request_payload_is_not_logged(context, tmp_path, caplog):
+    downloader, dbx, _, _, _ = context
+    dbx.files_download.side_effect = RuntimeError("sensitive-payload")
+    assert not downloader.download_file(metadata(), tmp_path / "file")
+    assert "sensitive-payload" not in caplog.text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory handle")
+def test_parent_redirect_during_transfer(context, tmp_path):
+    _, dbx, stats, stop, config = context
+    config.max_retries = 1
+    entry = metadata()
+    old = tmp_path / "original"
+    other = tmp_path / "other"
+    other.mkdir()
+
+    class Redirect(Response):
+        def iter_content(self, chunk_size):
+            yield from super().iter_content(chunk_size)
+            (tmp_path / "folder").rename(old)
+            (tmp_path / "folder").symlink_to(other, target_is_directory=True)
+
+    dbx.files_download.return_value = entry, Redirect(b"correct bytes")
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+    assert stats.files_failed == 1 and stats.files_verified == 0
+    assert not list(old.iterdir()) and not list(other.iterdir())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX link fallback")
+@pytest.mark.parametrize("fail", [True, False])
+def test_volume_without_hardlinks(context, tmp_path, monkeypatch, fail):
+    import errno
+
+    _, dbx, stats, stop, config = context
+    entry = metadata(path="/item")
+    dbx.files_download.return_value = entry, Response(b"correct bytes")
+    monkeypatch.setattr("os.link", Mock(side_effect=OSError(errno.ENOTSUP, "no links")))
+    if fail:
+        monkeypatch.setattr("os.replace", Mock(side_effect=OSError("read-only")))
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+    if fail:
+        assert stats.files_failed == 1 and not list(tmp_path.iterdir())
+    else:
+        assert stats.files_downloaded == 1
+        assert (tmp_path / "item").read_bytes() == b"correct bytes"

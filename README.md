@@ -3,159 +3,103 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Pull a whole Dropbox account down to a local or external drive, in parallel, with adaptive rate limiting, a live progress display, automatic dependency folder filtering, and Dropbox content-hash verification.
+Download a Dropbox folder or a whole account to a local or external drive. dbxpull downloads in parallel, reads files back from disk and checks their Dropbox content hashes. Run it again to skip verified matches.
 
-Not a backup tool: there is no version history and no schedule. It is a resumable bulk download, which is what the name says.
+![Six files downloaded, six skipped on resume, then one downloaded after a one-byte local edit](docs/dbxpull.gif)
 
-![The tail and summary of a sample-file demo](docs/dbxpull.gif)
-
-This recording is a controlled demo of an earlier version using sample files and a temporary destination: 164 files and 751 MB in 44 seconds at 16.9 MB/s, six downloads at a time, with two simulated rate limit hits handled by backing off rather than failing. It does not show the current content-hash verification. Version 1.1 adds a local read-back verification pass, so timings will depend on drive speed as well as the connection.
-
-## Features
-
-- **Parallel Downloads**: Configurable concurrent downloads (default: 6 threads)
-- **Smart Rate Limiting**: Adaptive rate limiter that adjusts based on API responses
-- **Exponential Backoff**: Automatic retry with jitter for failed requests
-- **Corruption Verification**: Reads saved files back and checks their size and Dropbox content hash before marking a download complete
-- **Verified Resume**: Skips an existing file only when its size and content hash match; downloads a fresh copy when either differs
-- **Dependency Filtering**: Automatically skips `node_modules`, `venv`, `.git` and 50 other build and dependency folders
-- **Beautiful Progress Display**: Real-time progress with speed, ETA, and per-file tracking
-- **Folder Picker**: GUI dialog to select destination if not configured
+The recording uses the CLI and Dropbox SDK against a local HTTP server with six selected test files. The second run downloads nothing. Changing `h` to `H` leaves `hello.txt` at 13 bytes. The third run detects the hash mismatch, saves the edited copy and downloads just that file. All six destination files verify.
 
 ## Installation
 
+Use Python 3.10 or newer and Git. Choose one command to install the CLI from this repository.
+
+**pipx**
+
 ```bash
-git clone https://github.com/mikheilkuzmidi/dbxpull.git
-cd dbxpull
-python3 -m venv venv
-source venv/bin/activate
-pip install -e .
+pipx install git+https://github.com/mikheilkuzmidi/dbxpull.git
 ```
+
+**uv**
+
+```bash
+uv tool install git+https://github.com/mikheilkuzmidi/dbxpull.git
+```
+
+Run `dbxpull --help` to check your installation. For an editable checkout, see [Development and tests](#development-and-tests).
 
 ## Setup
 
-### 1. Create a Dropbox App
-
-1. Go to the [Dropbox App Console](https://www.dropbox.com/developers/apps)
-2. Click **Create app**
-3. Choose **Scoped access** → **Full Dropbox**
-4. Name your app and click **Create app**
-
-### 2. Configure Permissions
-
-In the **Permissions** tab, enable:
-- `files.metadata.read`
-- `files.content.read`
-- `account_info.read`
-
-Click **Submit**.
-
-### 3. Set Up Authentication (Recommended: OAuth with Auto-Refresh)
-
-The recommended way to authenticate uses OAuth refresh tokens, which automatically renew access tokens during long downloads. Refresh tokens can still be revoked.
+1. Create a scoped app in the [Dropbox App Console](https://www.dropbox.com/developers/apps). Choose **Full Dropbox** to read the entire account.
+2. Enable `files.metadata.read`, `files.content.read` and `account_info.read` under **Permissions** and submit the changes.
+3. Open a private working directory **outside the download destination**. Run the following command from there.
 
 ```bash
-# Run the interactive authentication setup
 dbxpull auth
 ```
 
-This will:
-1. Ask for your **App Key** and **App Secret** (found in your app's Settings tab)
-2. Give you a browser URL to authorize the app
-3. Save the credentials to your `.env` file
+Enter your App Key and App Secret, open the authorization URL, allow access and paste the code. The App Secret and authorization code require a terminal that supports hidden input. The CLI does not display tokens.
 
-The downloader can now renew its access token during long runs.
+Answer **yes** to save the OAuth settings in the current directory's `.env`. Pressing Enter declines and leaves the file unchanged. The save preserves unrelated settings, refuses links and uses a private temporary file with mode `0600` on POSIX. The file contains plaintext credentials. Keep it private and out of version control.
 
-### Alternative: Manual Configuration
+Run dbxpull from that same working directory. It reads `.env` there and writes `dbxpull.log` there. Explicit environment variables take precedence. OAuth refresh tokens renew expiring access tokens unless access is revoked. An existing `DROPBOX_ACCESS_TOKEN` still works when refresh credentials are absent, but can expire during a long run.
 
-If you prefer to configure manually, copy the example config:
+### Settings
 
-```bash
-cp .env.example .env
-```
-
-Edit `.env` and fill in your values:
+Add these optional settings to your `.env` as needed. The interactive CLI offers a folder picker when no destination is set. The full list is in [.env.example](.env.example).
 
 ```ini
-# RECOMMENDED: OAuth with auto-refresh (run 'dbxpull auth' to get these)
-DROPBOX_APP_KEY="your_app_key"
-DROPBOX_APP_SECRET="your_app_secret"  
-DROPBOX_REFRESH_TOKEN="your_refresh_token"
-
-# Backup destination
-DROPBOX_BACKUP_DEST="/path/to/backup/folder"
-
-# OPTIONAL
-DROPBOX_ROOT_PATH=""                    # Folder to backup (empty = all)
-DROPBOX_CONCURRENT_DOWNLOADS="6"        # Parallel downloads
-DROPBOX_MAX_GB_PER_RUN="0"              # Limit per run (0 = unlimited)
+DROPBOX_BACKUP_DEST="/path/to/downloads"
+DROPBOX_ROOT_PATH=""
+DROPBOX_CONCURRENT_DOWNLOADS="6"
+DROPBOX_MAX_GB_PER_RUN="0"
+DROPBOX_TIMEOUT="300"
+DROPBOX_MAX_RETRIES="5"
 ```
 
-> **Note:** Legacy access tokens (from the "Generate" button) expire after 4 hours and are **not recommended** for long backups. Use `dbxpull auth` to set up auto-refreshing tokens instead.
-
-> **Tip:** The app automatically loads `.env`, no need to run `source .env`.
->
-> If you leave `DROPBOX_BACKUP_DEST` empty, the app will open a folder picker dialog.
+An empty root selects the whole account. The default is six workers, with a maximum of 20. The run limit uses decimal GB. Zero disables it. Use one setting per line, with comments on separate lines.
 
 ## Usage
 
-```bash
-python3 -m dbxpull
-```
+Run `dbxpull` or `dbxpull pull` for interactive options. You can filter by directory, file extension or size. The CLI asks how to handle local differences before downloading.
 
-Or after installation:
+For a configured destination, `-y` uses the default filters without prompts and prints a compact summary. The following commands preview the run and then download with the default conflict policy.
 
 ```bash
-dbxpull
+dbxpull pull -y --dry-run
+dbxpull pull -y --conflict keep
 ```
+
+A dry run lists Dropbox, verifies existing files and reports planned downloads and local differences. It does not transfer file contents, replace files or save conflict copies. It can create the destination directory and log.
+
+### Local changes
+
+A different size or hash may reflect a local edit, an update in Dropbox or damaged data. Choose a policy for the run.
+
+| Option | When the local file differs |
+| --- | --- |
+| `--conflict keep` (default) | Save the existing bytes beside the original as `name.local-<unique suffix>`, then put the verified Dropbox file at the original path. Allow extra space for the copy. |
+| `--conflict replace` | Deliberately replace the existing file after verification, without saving a copy. |
+
+An identical file is always skipped after verification. The log records saved copy paths. If preservation fails, the original stays in place. dbxpull refuses symlinks in the destination tree and checks for changes to files and directories during transfer. A detected change fails that file. Avoid concurrent writers to the destination. These checks do not lock the filesystem.
 
 ## Verification and resume
 
-Verification is always enabled. No extra flag or Dropbox permission is needed.
+1. The entire paginated scan must succeed before any download starts. A repeated cursor or conflicting destination paths abort the scan. The selected metadata stays in memory. At most twice the worker count is submitted to the download pool at once.
+2. Each transfer requests the scanned revision and checks the returned ID, revision, size and hash. It streams into a unique sibling `.dbxpull-*.part` file, flushes it to disk and reads it back before publication.
+3. The [Dropbox content hash](https://www.dropbox.com/developers/reference/content-hash) uses SHA-256 on each 4 MiB block, then hashes the concatenated binary digests. Missing or invalid hashes fail verification. Each run reads existing files again, including files with the expected size.
+4. Failed transfers and integrity checks are retried up to `DROPBOX_MAX_RETRIES` total attempts. Rate limits trigger backoff. Failed or interrupted transfers leave the previous file in place. Ctrl+C stops scheduling work. A pending request can take time to return.
+5. Run again to resume. Completed files are checked and unfinished files restart. A force-kill or power loss may leave hidden partial files. Remove these only when no pull is running.
 
-1. The scan records each selected file's size, revision and `content_hash`.
-2. Downloads request that exact revision and stream into a unique `.part` file on the destination drive.
-3. After flushing and closing the file, dbxpull reads the saved bytes and checks both size and Dropbox's content hash.
-4. Only a verified file replaces the final destination. A failed transfer or integrity check is retried up to `DROPBOX_MAX_RETRIES` attempts (default: 5). If all attempts fail, the existing destination is preserved and the failure is reported in the summary and `dbxpull.log`.
-5. On the next run, existing files are read and checked again before they are skipped. This detects same-size corruption and same-size changes in Dropbox, including files downloaded by older versions.
+The summary counts verified files, downloads, skipped matches, local differences, copies saved, replacements and failures. A run limit defers whole files that no longer fit. It counts file sizes and excludes retry traffic. Increase the limit for a file larger than the budget.
 
-The hash follows [Dropbox's content-hash algorithm](https://www.dropbox.com/developers/reference/content-hash): SHA-256 of each 4 MiB block, followed by SHA-256 of the concatenated binary block digests. It is not the ordinary SHA-256 checksum of the whole file. Verification uses bounded memory and adds local disk reads, including on resume.
-
-Missing or invalid hashes are failures, never a fallback to size-only checks. An incomplete Dropbox scan aborts the run instead of accepting a partial file list. The summary reports how many files were verified. A dry run reports planned downloads separately and does not claim they were downloaded or verified.
-
-Ctrl+C stops the run. Completed files are verified again next time; an unfinished file restarts from the beginning. Partial files are cleaned up on handled failures and interruptions. A force-kill or power loss may leave a hidden `.dbxpull-*.part` file, which is never treated as a finished download. These can be removed when no dbxpull process is running.
-
-Verification covers the selected Dropbox revisions and the local bytes read during this run. Run again to check the current contents later. Filtering still applies, and this tool does not retain version history, preserve all filesystem metadata, or remove local files deleted in Dropbox.
-
-If a run limit is set, whole files that do not fit within the remaining budget are deferred. Increase or remove the limit to download a file larger than that budget. The limit counts selected file sizes, not network bytes spent on retries.
+Verification covers selected revisions and bytes checked during this run. dbxpull does not schedule runs, maintain a version history, preserve all filesystem metadata or delete local files removed from Dropbox.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Successful run, successful dry run, or cancellation before downloading |
-| `1` | Configuration, scan, download or verification failure |
-| `2` | Files remain because of the configured run limit |
+| `0` | Successful run, successful preview or cancellation before downloading |
+| `1` | Configuration, scan, download, preservation or verification failure |
+| `2` | Files deferred by the run limit |
 | `130` | Interrupted with Ctrl+C or a termination signal |
-
-## Example Output
-
-```
-╔══════════════════════════════════════════════════════════════════════╗
-║                               DBXPULL                                ║
-╠══════════════════════════════════════════════════════════════════════╣
-║ Parallel Downloads  •  Smart Rate Limiting  •  Exponential Backoff   ║
-╚══════════════════════════════════════════════════════════════════════╝
-
-─── Configuration ─────────────────────────────────────────────────────
-  ✓ Configuration valid
-  ✓ Destination: /Volumes/Backup/Dropbox
-  ℹ Disk: 450.2 GB free / 1000.0 GB total
-
-  ✓ Connected to Dropbox
-
-─── Downloading ───────────────────────────────────────────────────────
-  [████████████████░░░░░░░░░░░░░░] 52.3%  4.45 GB / 8.5 GB
-  Speed:   12.5 MB/s  ETA:      5m 23s  Files: 6543/12543  Active: 6
-```
 
 ## Skipped Folders
 
@@ -165,37 +109,40 @@ Fifty three folder names are skipped by default, the full list being `DEFAULT_SK
 
 Directory matching is case-insensitive. Only parent directory names are matched, so an ordinary file such as `/project/.env` or `/project/build` is included. Turn off dependency filtering at the prompt to include these directories too.
 
-## Troubleshooting
-
-**"Authentication failed"**  
-If using legacy access tokens, they expire after 4 hours. Run `dbxpull auth` to set up auto-refreshing OAuth tokens instead.
-
-**"Token expired during backup"**  
-This happens with legacy access tokens on long backups. The solution is to use OAuth refresh tokens:
-```bash
-dbxpull auth
-```
-
-**"Rate limited" messages**  
-This is normal. The tool handles rate limits automatically with exponential backoff.
-
-**Folder picker doesn't open**  
-Make sure `tkinter` is installed. Alternatively, set `DROPBOX_BACKUP_DEST` in your `.env` file.
-
 ## Development and tests
 
 ```bash
-python -m pip install -e ".[dev]" build
+git clone https://github.com/mikheilkuzmidi/dbxpull.git
+cd dbxpull
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]" build twine
+python -m pip check
 python -m pytest --cov=dbxpull --cov-report=term-missing
 python -m ruff check .
 python -m mypy src/dbxpull
 python -m build
+python -m twine check --strict dist/*
 ```
 
-The tests compare hashes with fixed vectors generated by Dropbox's reference implementation at empty-file and 4 MiB block boundaries. Download tests cover same-size corruption, truncated and oversized transfers, changed metadata, read-back corruption, disk errors, retries, interruption, cleanup, destination preservation, real `.part` filenames, dry runs and concurrent run limits.
+Tests use dummy credentials and local fixtures. The end-to-end tests launch the CLI and use the real Dropbox SDK over loopback for OAuth renewal, pagination, rate limiting, interrupted transfers, retries, verified resume and conflict handling. Hash vectors cover empty files and 4 MiB boundaries. No Dropbox account or repository secrets are needed.
 
-The end-to-end suite launches the CLI in a subprocess and uses the real Dropbox SDK against a local HTTP test server. It exercises OAuth refresh, paginated scanning, filters, downloads, verified resume, corruption repair, rate limits and failure exit codes. All tests run locally with test data and dummy credentials. No `.env` file, Dropbox app, personal credentials or repository secrets are required, and the tests do not contact a real Dropbox account.
+Run the separate load check on macOS or Linux from the editable checkout.
+
+```bash
+python scripts/load_check.py --files 700000 --page-size 1000 --workers 6
+```
+
+This generates SDK metadata one page at a time and runs the production scanner, filters, path checks, budget accounting and bounded scheduler in dry-run mode. It reports wall time for both stages, process peak RSS in MiB and the high-water mark for submitted work. The scan time includes metadata generation. No payloads are downloaded or hashed and no per-entry files are created. Use the smaller end-to-end tests for transfer and hash verification.
+
+## CI and releases
+
+[Tests](.github/workflows/tests.yml) runs on branch pushes and pull requests. It separates unit tests from CLI subprocess tests, with timeouts for both. The matrix covers Python 3.10 through 3.15 on Linux and 3.12 on macOS and Windows. Packaging runs after the matrix succeeds. It checks lint, types, a smaller load run, both distributions and installed entry points in clean environments.
+
+For a future stable release, update the version in `pyproject.toml` and `src/dbxpull/__init__.py` together. Run all checks, review the intended commit and validate the proposed tag locally with `python scripts/check_release.py vX.Y.Z` on Python 3.11 or later, substituting the exact new version.
+
+Only when ready to publish, create and push that new stable tag on the reviewed commit. The [release workflow](.github/workflows/release.yml) checks the tag, reuses the full test and package workflow, then attaches the checked wheel and source archive to a GitHub Release. Only the final job can write repository contents. It requires the tag to already exist. No PyPI upload is configured.
 
 ## License
 
-MIT License, see [LICENSE](LICENSE) for details.
+[MIT](LICENSE)

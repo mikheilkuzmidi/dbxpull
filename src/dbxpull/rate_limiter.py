@@ -1,7 +1,7 @@
 """Adaptive rate limiter for Dropbox API requests."""
 
 import time
-from threading import Lock
+from threading import Event, Lock
 
 
 class AdaptiveRateLimiter:
@@ -41,14 +41,18 @@ class AdaptiveRateLimiter:
         self.rate_limit_times: list[float] = []
         self.consecutive_successes = 0
 
-    def wait(self) -> None:
+    def wait(self, stop: Event | None = None) -> None:
         """Wait for the appropriate delay before the next request."""
         with self.lock:
             now = time.time()
             elapsed = now - self.last_request_time
 
             if elapsed < self.current_delay:
-                time.sleep(self.current_delay - elapsed)
+                delay = self.current_delay - elapsed
+                if stop is None:
+                    time.sleep(delay)
+                elif stop.wait(delay):
+                    return
 
             self.last_request_time = time.time()
 
