@@ -265,6 +265,11 @@ class Cancelled(KeyboardInterrupt):
 
 
 def interactive() -> bool:
+    """Arrow-key questions need termios. Elsewhere, including Windows, prompts are typed."""
+    try:
+        import termios  # noqa: F401
+    except ImportError:
+        return False
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
@@ -587,8 +592,9 @@ class ProgressDisplay:
         self.running = True
         self.stop_event.clear()
         self.started = time.monotonic()
+        winch = getattr(signal, "SIGWINCH", None)  # absent on Windows
         try:
-            self._previous_winch = signal.signal(signal.SIGWINCH, lambda *_: None)
+            self._previous_winch = signal.signal(winch, lambda *_: None) if winch else None
         except ValueError:
             self._previous_winch = None  # not the main thread
         sys.stdout.write(Colors.HIDE_CURSOR)
@@ -610,6 +616,7 @@ class ProgressDisplay:
             sys.stdout.flush()
         if self._previous_winch is not None:
             signal.signal(signal.SIGWINCH, self._previous_winch)
+            self._previous_winch = None
 
     def _run(self) -> None:
         while not self.stop_event.is_set():

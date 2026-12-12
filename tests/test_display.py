@@ -1,7 +1,6 @@
 """The terminal display: fixed layout, stable lanes, questions in a real terminal."""
 
 import os
-import pty
 import re
 import select
 import subprocess
@@ -93,7 +92,11 @@ def test_summary_columns_line_up(capsys):
     assert "Backup complete" in lines[0]
 
 
+needs_pty = pytest.mark.skipif(sys.platform == "win32", reason="pseudo-terminals are POSIX only")
+
 def run_in_pty(script, env_extra=None, cols=90, rows=24):
+    import pty
+
     master, slave = pty.openpty()
     import fcntl
     import struct
@@ -144,6 +147,7 @@ def run_in_pty(script, env_extra=None, cols=90, rows=24):
         os.close(master)
 
 
+@needs_pty
 def test_arrow_keys_answer_questions_in_a_terminal():
     code, out = run_in_pty([("Skip build folders", b"\x1b[C"), ("[No]", b"\r"),
                             ("Local edits", b"\x1b[B"), ("Replace", b"\r")])
@@ -151,6 +155,7 @@ def test_arrow_keys_answer_questions_in_a_terminal():
     assert "RESULT False 1" in out
 
 
+@needs_pty
 def test_letter_shortcuts_and_unknown_sequences():
     # Shift+Right is ignored rather than read as Escape, then y answers at once.
     code, out = run_in_pty([("Skip build folders", b"\x1b[1;2C"), ("Skip build folders", b"y"),
@@ -158,6 +163,16 @@ def test_letter_shortcuts_and_unknown_sequences():
     assert "RESULT True 1" in out
 
 
+@needs_pty
 def test_escape_cancels_cleanly():
     code, out = run_in_pty([("Skip build folders", b"\x1b")])
     assert code == 0 and "CANCELLED" in out
+
+
+def test_questions_fall_back_to_typed_prompts_without_termios(monkeypatch):
+    import builtins
+
+    monkeypatch.setitem(sys.modules, "termios", None)
+    assert display.interactive() is False
+    monkeypatch.setattr(builtins, "input", lambda prompt: "n")
+    assert display.ask_yes_no("Skip build folders", True) is False
