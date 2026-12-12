@@ -1,5 +1,6 @@
 """Command-line interface for dbxpull."""
 
+import contextlib
 import getpass
 import logging
 import os
@@ -45,24 +46,20 @@ def select_folder_dialog() -> str | None:
 
 def prompt_for_destination() -> str | None:
     """Prompt user for destination - try GUI first, fall back to terminal."""
-    from .display import Colors, print_info, print_warning
+    from .display import Status, ask_text, print_note
 
-    print_info("No destination folder configured.")
-    print()
-
-    # Try GUI dialog first
-    print_info("Opening folder picker...")
+    status = Status("destination")
+    status.show("not set, opening a folder picker")
     folder = select_folder_dialog()
-
     if folder:
+        status.done(folder)
         return folder
-
-    # Fall back to terminal input
-    print_warning("Could not open folder picker. Please enter path manually.")
+    status.done("not set")
+    print_note("No folder picker is available here. Type the folder to download into.")
     try:
-        path = input(f"  {Colors.CYAN}?{Colors.RESET} Enter backup destination path: ").strip()
-        return path if path else None
-    except (EOFError, KeyboardInterrupt):
+        path = ask_text("destination", lambda value: value)
+        return str(path) if path else None
+    except KeyboardInterrupt:
         return None
 
 
@@ -103,8 +100,7 @@ def setup_logging(log_file: Path) -> None:
 
 def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.Dropbox":
     """Validate config and connect to Dropbox. Returns Dropbox client."""
-    from .display import print_error, print_header, print_info, print_success, print_warning
-    from .utils import human_size
+    from .display import Status, print_error, print_fact, print_info, print_warning, size, tilde
 
     try:
         import dropbox
@@ -114,7 +110,6 @@ def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.D
         print_info("Install it with: pip install dropbox")
         sys.exit(1)
 
-    # Validate config
     errors = config.validate()
     if errors:
         for error in errors:
@@ -123,29 +118,20 @@ def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.D
 
     dest = config.ensure_dest_exists()
     if not compact:
-        print_header("Configuration")
-        print_success(f"Destination: {dest}")
-        # Show disk space
-        try:
-            usage = shutil.disk_usage(dest)
-            print_info(f"Disk: {usage.free / 1e9:.1f} GB free / {usage.total / 1e9:.1f} GB total")
-        except OSError:
-            pass
+        free = ""
+        with contextlib.suppress(OSError):
+            free = f"   {size(shutil.disk_usage(dest).free)} free"
+        print_fact("source", f"Dropbox {config.root_path or '/'}")
+        print_fact("destination", f"{tilde(dest)}{free}")
+        limit = f"{config.max_gb_per_run:g} GB per run" if config.max_gb_per_run > 0 else "no run limit"
+        print_fact("workers", f"{config.max_concurrent_downloads} · timeout {config.download_timeout} s · "
+                              f"{config.max_retries} retries · {limit}")
 
-        print()
-        print_info(f"Threads: {config.max_concurrent_downloads}")
-        print_info(f"Timeout: {config.download_timeout}s")
-        print_info(f"Max retries: {config.max_retries}")
-
-        # Connect to Dropbox
-        print()
-        print_info("Connecting to Dropbox...")
-
+    status = None if compact else Status("account")
+    if status:
+        status.show("connecting to Dropbox")
     try:
-        # Use refresh token authentication if available (recommended - auto-refreshes)
         if config.has_refresh_token_auth():
-            if not compact:
-                print_info("Using refresh token authentication (auto-refresh enabled)")
             dbx = dropbox.Dropbox(
                 app_key=config.app_key,
                 app_secret=config.app_secret,
@@ -155,9 +141,11 @@ def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.D
                 max_retries_on_rate_limit=0,
             )
         else:
-            # Fall back to legacy access token
-            print_warning("Using legacy access token (may expire during long backups)")
-            print_info("Run 'dbxpull auth' to set up auto-refreshing tokens")
+            if status:
+                status.done("legacy access token")
+                status = Status("account")
+            print_warning("Using a legacy access token, which can expire during long runs.")
+            print_info("Run 'dbxpull auth' to set up auto-refreshing tokens.")
             dbx = dropbox.Dropbox(
                 oauth2_access_token=config.access_token,
                 timeout=config.download_timeout,
@@ -166,22 +154,21 @@ def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.D
             )
 
         account = dbx.users_get_current_account()
-        if compact:
+        if compact or status is None:
             return dbx
-        print_success(f"Connected: {account.name.display_name} ({account.email})")
-
-        # Show storage usage
+        status.done(f"{account.name.display_name} · {account.email}")
         try:
             space = dbx.users_get_space_usage()
             if hasattr(space.allocation, "get_individual"):
                 allocated = space.allocation.get_individual().allocated
-                print_info(f"Storage: {human_size(space.used)} / {human_size(allocated)}")
+                print_fact("storage", f"{size(space.used)} of {size(allocated)} used")
         except Exception:
             pass
-
         return dbx
 
     except AuthError:
+        if status:
+            status.done("not connected")
         print_error("Authentication failed.")
         if config.has_refresh_token_auth():
             print_info("Your refresh token may be invalid. Run 'dbxpull auth' to re-authenticate.")
@@ -191,82 +178,42 @@ def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.D
             )
         sys.exit(1)
     except Exception:
+        if status:
+            status.done("not connected")
         print_error("Connection failed. Check your network and Dropbox credentials.")
         sys.exit(1)
 
 
 def configure_filters(*, dry_run: bool = False) -> "FilterOptions":
     """Interactive filter configuration."""
-    from .display import Colors, ask_choice, ask_yes_no, print_header, print_success, print_warning
+    from .display import ask_choice, ask_text, ask_yes_no, print_header, print_note
+    from .filters import parse_extensions
     from .models import FilterOptions
-    from .utils import human_size, parse_size
+    from .utils import parse_size
 
     filters = FilterOptions()
 
-    print_header("Backup Options")
-    print()
+    print_header("Options")
+    print_note("Build folders are node_modules, venv, .next, dist, build, __pycache__, .git and similar.")
+    filters.skip_dependencies = ask_yes_no("Skip build folders", True)
 
-    # Dependency folders
-    print(f"  {Colors.BOLD}Dependency Folders{Colors.RESET}")
-    print(
-        f"  {Colors.DIM}Includes: node_modules, venv, .next, dist, build, __pycache__, .git, etc.{Colors.RESET}"
-    )
-    print()
-
-    filters.skip_dependencies = ask_yes_no("Skip dependency/build folders?", True)
-    print_success(
-        "Will skip dependency folders" if filters.skip_dependencies else "Will include all folders"
-    )
-    print()
-
-    # Advanced filters
-    if ask_yes_no("Configure advanced filters?", False):
-        # Extension filters
+    if ask_yes_no("Advanced filters", False):
         choice = ask_choice(
-            "File type filter?",
-            ["All file types", "Include only specific extensions", "Exclude specific extensions"],
+            "File types",
+            ["All file types", "Only these extensions", "Everything except these extensions"],
             0,
         )
-
         if choice == 1:
-            ext_input = input("\n  Enter extensions to include (e.g., jpg,png,pdf): ").strip()
-            if ext_input:
-                from .filters import parse_extensions
-
-                filters.include_extensions = parse_extensions(ext_input)
-                print_success(f"Including only: {', '.join(sorted(filters.include_extensions))}")
+            filters.include_extensions = ask_text("Only extensions", parse_extensions,
+                                                  example="jpg,png,pdf") or set()
         elif choice == 2:
-            ext_input = input("\n  Enter extensions to exclude (e.g., log,tmp,bak): ").strip()
-            if ext_input:
-                from .filters import parse_extensions
+            filters.exclude_extensions = ask_text("Skip extensions", parse_extensions,
+                                                  example="log,tmp,bak") or set()
+        filters.min_size_bytes = ask_text("Minimum size", parse_size, example="10MB, blank for none") or 0
+        filters.max_size_bytes = ask_text("Maximum size", parse_size, example="2GB, blank for none") or 0
 
-                filters.exclude_extensions = parse_extensions(ext_input)
-                print_success(f"Excluding: {', '.join(sorted(filters.exclude_extensions))}")
-
-        # Size filters
-        print(f"\n  {Colors.BOLD}Size Filters{Colors.RESET} (e.g., 1KB, 10MB, 1GB, or 0 for none)")
-
-        try:
-            min_input = input("  Minimum file size: ").strip()
-            if min_input and min_input != "0":
-                filters.min_size_bytes = parse_size(min_input)
-                print_success(f"Minimum size: {human_size(filters.min_size_bytes)}")
-        except ValueError:
-            print_warning("Invalid size, skipping")
-
-        try:
-            max_input = input("  Maximum file size: ").strip()
-            if max_input and max_input != "0":
-                filters.max_size_bytes = parse_size(max_input)
-                print_success(f"Maximum size: {human_size(filters.max_size_bytes)}")
-        except ValueError:
-            print_warning("Invalid size, skipping")
-
-    print()
-    filters.dry_run = dry_run or ask_yes_no("Perform a dry run (no actual downloads)?", False)
-    if filters.dry_run:
-        print_warning("DRY RUN MODE ENABLED")
-
+    filters.dry_run = dry_run or ask_yes_no(
+        "Dry run", False, note="Yes only lists and verifies, nothing is downloaded")
     return filters
 
 
@@ -287,21 +234,22 @@ def main(
         Exit code (0 for success, non-zero for errors)
     """
     from .display import (
-        Colors,
+        Cancelled,
         ask_choice,
         ask_yes_no,
         print_banner,
         print_error,
+        print_fact,
         print_header,
         print_info,
         print_summary,
         print_warning,
+        size,
+        tilde,
     )
     from .downloader import run_backup
     from .models import DownloadStats, FilterOptions
     from .scanner import ScanError, scan_dropbox
-    from .utils import human_size
-
     if config is None:
         try:
             config = Config.from_env()
@@ -328,10 +276,7 @@ def main(
 
     # Check if authentication is configured
     if not config.has_refresh_token_auth() and not config.has_legacy_token_auth():
-        print_header("Configuration")
-        print()
-        print_error("No Dropbox authentication configured!")
-        print()
+        print_error("No Dropbox authentication is configured.")
         print_info("Run 'dbxpull auth' to set up authentication.")
         print()
         return 1
@@ -360,36 +305,29 @@ def main(
         if yes:
             filters = FilterOptions(dry_run=dry_run)
         else:
-            print_info(f"Log file: {log_file}")
-            filters = configure_filters(dry_run=dry_run)
-            if conflict is None:
-                choice = ask_choice(
-                    "If a local file differs from Dropbox:",
-                    [
-                        "Keep a local copy alongside the verified download",
-                        "Replace the local file without saving a copy",
-                    ],
-                )
-                config.conflict = "replace" if choice == 1 else "keep"
-            # Show summary before starting
-            print_header("Ready to Preview" if filters.dry_run else "Ready to Backup")
-            print()
-            print(f"    {Colors.BOLD}Source:{Colors.RESET}  Dropbox:{config.root_path or '/'}")
-            print(f"    {Colors.BOLD}Dest:{Colors.RESET}    {config.dest_root}")
-            print(f"    {Colors.BOLD}Threads:{Colors.RESET} {config.max_concurrent_downloads}")
-            print(f"    {Colors.BOLD}Conflicts:{Colors.RESET} {config.conflict}")
-            if config.max_gb_per_run > 0:
-                print(
-                    f"    {Colors.BOLD}Limit:{Colors.RESET}   {config.max_gb_per_run:.0f} GB per run"
-                )
-            print()
-
-            if not ask_yes_no("Start preview?" if filters.dry_run else "Start backup?", True):
-                print_info("Backup cancelled.")
+            print_fact("log", tilde(log_file))
+            try:
+                filters = configure_filters(dry_run=dry_run)
+                if conflict is None:
+                    choice = ask_choice(
+                        "Local edits",
+                        [
+                            "Keep a copy beside the verified download",
+                            "Replace the local file without saving a copy",
+                        ],
+                    )
+                    config.conflict = "replace" if choice == 1 else "keep"
+                start = ask_yes_no("Start dry run" if filters.dry_run else "Start backup", True)
+            except Cancelled:
+                print()
+                print_info("Cancelled. Nothing was downloaded.")
+                return 130
+            if not start:
+                print()
+                print_info("Backup cancelled. Nothing was downloaded.")
                 return 0
 
-            # Scan Dropbox
-            print_header("Scanning")
+            print_header("Scan")
         try:
             files, deps, other = scan_dropbox(
                 dbx,
@@ -416,9 +354,16 @@ def main(
 
         if not yes:
             total_size = sum(f.size for f in files)
-            verb = "Preview" if filters.dry_run else "Process"
-            if not ask_yes_no(f"{verb} {len(files):,} files ({human_size(total_size)})?"):
-                print_info("Backup cancelled.")
+            verb = "Check" if filters.dry_run else "Download"
+            try:
+                go = ask_yes_no(f"{verb} {len(files):,} files", True, note=f"{size(total_size)} in total")
+            except Cancelled:
+                print()
+                print_info("Cancelled. Nothing was downloaded.")
+                return 130
+            if not go:
+                print()
+                print_info("Backup cancelled. Nothing was downloaded.")
                 return 0
 
         stats = DownloadStats()
@@ -457,7 +402,7 @@ def run_auth() -> int:
     """Obtain an offline token without displaying credentials or SDK errors."""
     from .display import ask_yes_no, print_error, print_header, print_info, print_success
 
-    print_header("Dropbox OAuth Setup")
+    print_header("Dropbox sign-in")
     print_info("App settings: https://www.dropbox.com/developers/apps")
     path = Path.cwd() / ".env"
     try:
@@ -499,7 +444,11 @@ def run_auth() -> int:
         print_error("OAuth failed. Check your connection and try again with a new code.")
         return 1
 
-    if not ask_yes_no(f"Save OAuth credentials to {path}?", default=False):
+    try:
+        save = ask_yes_no(f"Save OAuth credentials to {path}?", default=False)
+    except KeyboardInterrupt:
+        save = False
+    if not save:
         print_info("No credentials saved. Run dbxpull auth again to save a new token.")
         return 0
     try:

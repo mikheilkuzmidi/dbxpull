@@ -12,10 +12,10 @@ if TYPE_CHECKING:
     from dropbox.files import FileMetadata
 
 from .config import Config
-from .display import Colors, print_info, print_success
+from .display import Status, count, print_fact, print_info, size
 from .filters import check_filters
 from .models import FilterOptions
-from .utils import exponential_backoff_with_jitter, human_size, normalize_dropbox_path
+from .utils import exponential_backoff_with_jitter, normalize_dropbox_path
 
 
 class ScanError(RuntimeError):
@@ -73,8 +73,9 @@ def scan_dropbox(
 
     stop_event = stop_event if stop_event is not None else Event()
 
-    if not compact:
-        print_info("Scanning Dropbox... this may take a while for large accounts.")
+    status = None if compact else Status("listed")
+    if status:
+        status.show("reading the file list")
 
     skip_names = {name.casefold() for name in config.skip_dir_names}
     total_size = 0
@@ -95,7 +96,6 @@ def scan_dropbox(
     )
 
     start_time = time.monotonic()
-    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
     while True:
         for entry in result.entries:
@@ -129,20 +129,14 @@ def scan_dropbox(
             files.append(entry)
             total_size += entry.size
 
-            # Update progress every 100 files
-            if not compact and total_scanned % 100 == 0:
+            # Update progress every 100 files, in place and at fixed widths.
+            if status and total_scanned % 100 == 0:
                 elapsed = time.monotonic() - start_time
-                rate = total_scanned / elapsed if elapsed > 0 else 0
-                spin_char = spinner[int(time.time() * 10) % len(spinner)]
-
-                print(
-                    f"\r  {Colors.CYAN}{spin_char}{Colors.RESET} "
-                    f"{total_scanned:,} scanned | "
-                    f"{Colors.GREEN}{len(files):,}{Colors.RESET} selected ({human_size(total_size)}) | "
-                    f"{rate:.0f}/s    ",
-                    end="",
-                    flush=True,
-                )
+                pace = total_scanned / elapsed if elapsed > 0 else 0
+                status.show(f"{total_scanned:>9,} listed   {len(files):>9,} selected   "
+                            f"{size(total_size):>10}   {pace:>6,.0f} per second")
+                if not status.live:
+                    print_info(f"{total_scanned:,} listed, {len(files):,} selected ({size(total_size)})")
 
         # Check for more results
         if not result.has_more:
@@ -161,21 +155,17 @@ def scan_dropbox(
     if stop_event.is_set():
         raise InterruptedError("Scan interrupted")
     if compact:
-        print_info(f"Selected {len(files):,} files ({human_size(total_size)})")
+        print_info(f"Selected {len(files):,} files ({size(total_size)})")
         return files, skip_dependency, skip_other
 
-    # Clear the progress line
-    print("\r" + " " * 80 + "\r", end="")
-
-    # Print summary
-    print_success("Scan complete!")
-    print()
-    print(f"    Total scanned:      {total_scanned:,}")
-    print(
-        f"    {Colors.GREEN}Selected:   {Colors.RESET}         {len(files):,} ({human_size(total_size)})"
-    )
-    print(f"    {Colors.MAGENTA}Skipped (deps):{Colors.RESET}     {skip_dependency:,}")
-    print(f"    {Colors.YELLOW}Skipped (other):{Colors.RESET}    {skip_other:,}")
-
-    print()
+    assert status is not None  # set whenever the output is not compact
+    status.done(count(total_scanned, "file"))
+    print_fact("selected", f"{count(len(files), 'file')} · {size(total_size)}")
+    skipped = []
+    if skip_dependency:
+        skipped.append(f"{skip_dependency:,} in build folders")
+    if skip_other:
+        skipped.append(f"{skip_other:,} by filters")
+    if skipped:
+        print_fact("skipped", " · ".join(skipped))
     return files, skip_dependency, skip_other

@@ -62,6 +62,8 @@ class DownloadStats:
     rate_limit_hits: int = 0
     retries_total: int = 0
 
+    saved_copies: list[str] = field(default_factory=list)
+
     _lock: Lock = field(default_factory=Lock)
     _active: dict[int, ActiveDownload] = field(default_factory=dict)
     _next_slot: int = 0
@@ -71,6 +73,11 @@ class DownloadStats:
         with self._lock:
             current = getattr(self, attr)
             setattr(self, attr, current + value)
+
+    def note_copy(self, name: str) -> None:
+        """Remember where a local edit was saved, for the summary."""
+        with self._lock:
+            self.saved_copies.append(name)
 
     def start_download(self, path: str, total_bytes: int) -> int:
         """Register a new active download. Returns slot ID."""

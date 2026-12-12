@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 from .config import Config
 from .destination import Destination, DestinationChanged, destination_path, snapshot
-from .display import Colors, ProgressDisplay, print_header, print_info, print_warning
+from .display import ProgressDisplay, print_header, print_note, print_warning
 from .integrity import IntegrityError, require_content_hash, verify_file
 from .models import DownloadStats, FilterOptions
 from .rate_limiter import AdaptiveRateLimiter
@@ -133,6 +133,11 @@ class Downloader:
                     return False
                 if saved:
                     self.stats.increment("copies_saved")
+                    try:
+                        self.stats.note_copy(
+                            Path(saved).resolve().relative_to(Path(self.config.dest_root).resolve()).as_posix())
+                    except (TypeError, ValueError):
+                        self.stats.note_copy(Path(saved).name)
                 elif target.before is not None:
                     self.stats.increment("copies_replaced")
                 self.stats.increment("files_verified")
@@ -195,20 +200,22 @@ def run_backup(
     stats.files_total = len(files)
     stats.bytes_total = sum(f.size for f in files)
     limiter = AdaptiveRateLimiter(config.min_download_delay)
-    display = ProgressDisplay(stats, limiter, config.max_concurrent_downloads)
+    display = ProgressDisplay(stats, limiter, config.max_concurrent_downloads, dry_run=filters.dry_run)
     downloader = Downloader(dbx, limiter, stats, stop_event, config)
 
     if not compact:
-        print_header("Downloading")
+        print_header("Dry run" if filters.dry_run else "Download")
+        workers = config.max_concurrent_downloads
+        print_note(f"Started {datetime.now().strftime('%H:%M:%S')} with {workers} "
+                   f"worker{'' if workers == 1 else 's'}.")
         if filters.dry_run:
-            print_warning("DRY RUN MODE - No files will be downloaded")
-        print_info("Content-hash verification enabled for downloads and existing files")
-        print_info(f"Started: {datetime.now().strftime('%H:%M:%S')}")
-        print_info(f"Threads: {config.max_concurrent_downloads}")
+            print_note("Nothing is downloaded. Local files are verified and downloads are planned.")
+        else:
+            print_note("Every file is verified against its Dropbox content hash.")
+        print()
 
     show_progress = not compact and is_tty()
     if show_progress:
-        print(Colors.HIDE_CURSOR, end="", flush=True)
         display.start()
     reserved_bytes = 0
     budget_lock = Lock()
@@ -235,9 +242,7 @@ def run_backup(
             logger.warning("Local file differs: %s", entry.path_display)
             if compact:
                 reason = "Hash mismatch" if before.st_size == entry.size else "Size mismatch"
-                print_warning(
-                    f"{Colors.YELLOW}{reason}{Colors.RESET}: {entry.path_display.lstrip('/')}"
-                )
+                print_warning(f"{reason}: {entry.path_display.lstrip('/')}")
 
         # Reserve the whole file so concurrent workers cannot exceed the budget.
         with budget_lock:
@@ -303,4 +308,3 @@ def run_backup(
     finally:
         if show_progress:
             display.stop()
-            print(Colors.SHOW_CURSOR, end="", flush=True)

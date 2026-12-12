@@ -5,9 +5,9 @@
 
 Download a Dropbox folder or a whole account to a local or external drive. dbxpull downloads in parallel, reads files back from disk and checks their Dropbox content hashes. Run it again to skip verified matches.
 
-![Interactive dbxpull run showing the option to keep a local copy, download progress and the verification summary](docs/dbxpull.gif?v=784e661b)
+![Interactive dbxpull run: options answered with the arrow keys, four download lanes and the verification summary](docs/dbxpull.gif?v=9bfde99e)
 
-This interactive run uses the Dropbox SDK with a local HTTP test server. Choosing **Keep a local copy** preserves the edited `sales.csv`. dbxpull downloads only that file, skips five matching files and verifies all six destination files.
+This interactive run uses the Dropbox SDK against a local HTTP test server with 14 files. Two files in `node_modules` are skipped, `orders.csv` already matches and is not downloaded again, and the locally edited `sales.csv` is kept beside the verified download. All 12 selected files match their Dropbox content hashes.
 
 ## Installation
 
@@ -60,7 +60,7 @@ An empty root selects the whole account. The default is six workers, with a maxi
 
 ## Usage
 
-Run `dbxpull` or `dbxpull pull` for interactive options. You can filter by directory, file extension or size. The CLI asks how to handle local differences before downloading.
+Run `dbxpull` or `dbxpull pull` for interactive options. Answer with the arrow keys and Enter, or press `y` or `n`. Esc cancels before anything is downloaded. You can filter by directory, file extension or size. The CLI asks how to handle local differences before downloading.
 
 For a configured destination, `-y` uses the default filters without prompts and prints a compact summary. The following commands preview the run and then download with the default conflict policy.
 
