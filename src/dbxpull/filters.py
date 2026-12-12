@@ -15,13 +15,22 @@ def should_skip_file(
     filters: FilterOptions,
     skip_dirs: set[str] = DEFAULT_SKIP_DIRS,
 ) -> tuple[bool, str]:
+    """Filter one file with an optional custom directory list."""
+    return check_filters(entry, filters, {name.casefold() for name in skip_dirs})
+
+
+def check_filters(
+    entry: "FileMetadata",
+    filters: FilterOptions,
+    skip_names: set[str],
+) -> tuple[bool, str]:
     """
     Determine if a file should be skipped based on filter options.
 
     Args:
         entry: Dropbox file metadata
         filters: Filter options
-        skip_dirs: Set of directory names to skip
+        skip_names: Case-folded directory names to skip
 
     Returns:
         Tuple of (should_skip: bool, reason: str)
@@ -29,21 +38,15 @@ def should_skip_file(
     """
     # Check if in a dependency directory
     if filters.skip_dependencies:
-        skip_names = {name.casefold() for name in skip_dirs}
         directory_parts = entry.path_lower.split("/")[:-1]
         if any(part.casefold() in skip_names for part in directory_parts):
             return True, "dependency"
 
-    # Get file extension
-    ext = Path(entry.name).suffix.lower().lstrip(".")
-
-    # Check include filter (if set, only include matching extensions)
-    if filters.include_extensions and ext not in filters.include_extensions:
-        return True, "extension"
-
-    # Check exclude filter
-    if filters.exclude_extensions and ext in filters.exclude_extensions:
-        return True, "extension"
+    if filters.include_extensions or filters.exclude_extensions:
+        ext = Path(entry.name).suffix.lower().lstrip(".")
+        if (filters.include_extensions and ext not in filters.include_extensions
+                or ext in filters.exclude_extensions):
+            return True, "extension"
 
     # Check minimum size
     if filters.min_size_bytes > 0 and entry.size < filters.min_size_bytes:

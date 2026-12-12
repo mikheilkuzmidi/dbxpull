@@ -3,10 +3,10 @@
 import contextlib
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import secrets
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from threading import Event, Lock
 from typing import TYPE_CHECKING
 
@@ -15,24 +15,14 @@ if TYPE_CHECKING:
     from dropbox.files import FileMetadata
 
 from .config import Config
+from .destination import Destination, DestinationChanged, check_snapshot, destination_path, snapshot
 from .display import Colors, ProgressDisplay, print_header, print_info, print_warning
 from .integrity import IntegrityError, require_content_hash, verify_file
 from .models import DownloadStats, FilterOptions
 from .rate_limiter import AdaptiveRateLimiter
-from .utils import exponential_backoff_with_jitter, human_size
+from .utils import exponential_backoff_with_jitter, human_size, is_tty
 
 logger = logging.getLogger(__name__)
-
-
-def destination_path(root: Path, remote_path: str) -> Path:
-    """Reject paths or existing symlinks that could write outside the destination."""
-    parts = remote_path.removeprefix("/").split("/")
-    if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
-        raise ValueError(f"Unsafe destination path: {remote_path}")
-    dest = root.joinpath(*parts)
-    if not dest.resolve().is_relative_to(root.resolve()):
-        raise ValueError(f"Destination escapes root: {remote_path}")
-    return dest
 
 
 class Downloader:
@@ -52,10 +42,13 @@ class Downloader:
         self.stop_event = stop_event
         self.config = config
 
-    def download_file(self, entry: "FileMetadata", dest: Path) -> bool:
+    def download_file(
+        self,
+        entry: "FileMetadata",
+        dest: Path,
+        target: Destination | None = None,
+    ) -> bool:
         """Return True only after stored bytes match the scanned Dropbox revision."""
-        from dropbox.exceptions import RateLimitError
-
         if self.stop_event.is_set():
             return False
 
@@ -64,85 +57,124 @@ class Downloader:
             expected_hash = require_content_hash(entry.content_hash)
             if not entry.rev:
                 raise IntegrityError("Missing Dropbox revision; file cannot be verified")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            for attempt in range(self.config.max_retries):
-                tmp_path = None
-                try:
-                    self.limiter.wait()
-                    if self.stop_event.is_set():
-                        return False
-                    self.stats.update_download(slot, 0)
-                    logger.debug("Downloading: %s (%s)", entry.path_display, human_size(entry.size))
-                    metadata, response = self.dbx.files_download(f"rev:{entry.rev}")
-                    with contextlib.closing(response):
-                        if (
-                            metadata.id != entry.id or metadata.rev != entry.rev
-                            or metadata.size != entry.size
-                            or require_content_hash(metadata.content_hash) != expected_hash
-                        ):
-                            raise IntegrityError("Download metadata does not match scanned revision")
-                        # A unique sibling avoids collisions with real files named *.part.
-                        # Keeping it on the destination volume also makes replace atomic.
-                        with NamedTemporaryFile(
-                            mode="wb", dir=dest.parent, prefix=".dbxpull-", suffix=".part",
-                            delete=False,
-                        ) as target:
-                            tmp_path = Path(target.name)
-                            downloaded = 0
-                            for chunk in response.iter_content(self.config.chunk_size):
-                                if self.stop_event.is_set():
-                                    return False
-                                if chunk:
-                                    downloaded += len(chunk)
-                                    if downloaded > entry.size:
-                                        raise IntegrityError("Download exceeds expected size")
-                                    target.write(chunk)
-                                    self.stats.update_download(slot, downloaded)
-                            target.flush()
-                            os.fsync(target.fileno())
-                    # Read back the stored file, not just the incoming network buffers.
-                    verify_file(tmp_path, entry.size, expected_hash, self.stop_event)
-                    if self.stop_event.is_set():
-                        return False
-                    tmp_path.replace(dest)
-                    self.stats.increment("files_verified")
-                    self.limiter.record_success()
-                    return True
-                except InterruptedError:
-                    return False
-                except Exception as error:
-                    if isinstance(error, IntegrityError):
-                        self.stats.increment("integrity_failures")
-                    if isinstance(error, RateLimitError):
-                        self.stats.increment("rate_limit_hits")
-                        self.limiter.record_rate_limit()
-                    if attempt == self.config.max_retries - 1:
-                        logger.error("Failed to download %s after %d attempts: %s",
-                                     entry.path_display, self.config.max_retries, error)
-                        return False
-                    self.stats.increment("retries_total")
-                    wait_time = exponential_backoff_with_jitter(
-                        attempt, self.config.backoff_base,
-                        self.config.backoff_factor, self.config.backoff_max,
-                    )
-                    if isinstance(error, RateLimitError) and error.backoff:
-                        wait_time = error.backoff
-                    logger.warning("Error downloading %s: %s, retrying in %.1fs",
-                                   entry.path_display, error, wait_time)
-                    if self.stop_event.wait(wait_time):
-                        return False
-                finally:
-                    if tmp_path is not None:
-                        with contextlib.suppress(FileNotFoundError):
-                            tmp_path.unlink()
-            return False
-        except (OSError, IntegrityError) as error:
-            logger.error("Cannot download %s: %s", entry.path_display, error)
+            if target is None:
+                target = Destination(Path(self.config.dest_root), dest, snapshot(dest))
+            with target.open_parent():
+                return self._transfer(entry, target, expected_hash, slot)
+        except (OSError, ValueError) as error:
+            logger.error("Cannot download %s: %s", entry.path_display, type(error).__name__)
             if isinstance(error, IntegrityError):
                 self.stats.increment("integrity_failures")
             return False
         finally:
             self.stats.finish_download(slot)
+
+    def _transfer(
+        self,
+        entry: "FileMetadata",
+        target: Destination,
+        expected_hash: str,
+        slot: int,
+    ) -> bool:
+        from dropbox.exceptions import RateLimitError
+
+        for attempt in range(self.config.max_retries):
+            tmp_path = None
+            try:
+                self.limiter.wait(self.stop_event)
+                if self.stop_event.is_set():
+                    return False
+                self.stats.update_download(slot, 0)
+                logger.debug("Downloading: %s (%s)", entry.path_display, human_size(entry.size))
+                metadata, response = self.dbx.files_download(f"rev:{entry.rev}")
+                with contextlib.closing(response):
+                    if (
+                        metadata.id != entry.id
+                        or metadata.rev != entry.rev
+                        or metadata.size != entry.size
+                        or require_content_hash(metadata.content_hash) != expected_hash
+                    ):
+                        raise IntegrityError("Download metadata does not match scanned revision")
+                    target.check()
+                    candidate = target.path.with_name(f".dbxpull-{secrets.token_hex(12)}.part")
+                    descriptor = target.create(candidate)
+                    tmp_path = candidate
+                    with os.fdopen(descriptor, "wb") as stream:
+                        downloaded = 0
+                        for chunk in response.iter_content(self.config.chunk_size):
+                            if self.stop_event.is_set():
+                                return False
+                            if chunk:
+                                downloaded += len(chunk)
+                                if downloaded > entry.size:
+                                    raise IntegrityError("Download exceeds expected size")
+                                stream.write(chunk)
+                                self.stats.update_download(slot, downloaded)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                # Read back the stored file, not just the incoming network buffers.
+                target.check()
+                temp_info = snapshot(tmp_path)
+                if temp_info is None:
+                    raise DestinationChanged("Temporary file disappeared")
+                verify_file(tmp_path, entry.size, expected_hash, self.stop_event)
+                if self.stop_event.is_set():
+                    return False
+                try:
+                    saved = target.publish(
+                        tmp_path, temp_info, self.config.conflict, self.stop_event
+                    )
+                except OSError as error:
+                    # Retrying publication could create extra copies of an edit.
+                    logger.error("Cannot publish %s: %s", entry.path_display, type(error).__name__)
+                    return False
+                if saved:
+                    self.stats.increment("copies_saved")
+                elif target.before is not None:
+                    self.stats.increment("copies_replaced")
+                self.stats.increment("files_verified")
+                self.limiter.record_success()
+                return True
+            except InterruptedError:
+                return False
+            except DestinationChanged:
+                logger.error("Local destination changed: %s", entry.path_display)
+                return False
+            except Exception as error:
+                if isinstance(error, IntegrityError):
+                    self.stats.increment("integrity_failures")
+                if isinstance(error, RateLimitError):
+                    self.stats.increment("rate_limit_hits")
+                    self.limiter.record_rate_limit()
+                if attempt == self.config.max_retries - 1:
+                    logger.error(
+                        "Failed to download %s after %d attempts: %s",
+                        entry.path_display,
+                        self.config.max_retries,
+                        type(error).__name__,
+                    )
+                    return False
+                self.stats.increment("retries_total")
+                wait_time = exponential_backoff_with_jitter(
+                    attempt,
+                    self.config.backoff_base,
+                    self.config.backoff_factor,
+                    self.config.backoff_max,
+                )
+                if isinstance(error, RateLimitError) and error.backoff:
+                    wait_time = error.backoff
+                logger.warning(
+                    "Error downloading %s: %s, retrying in %.1fs",
+                    entry.path_display,
+                    type(error).__name__,
+                    wait_time,
+                )
+                if self.stop_event.wait(wait_time):
+                    return False
+            finally:
+                if tmp_path is not None:
+                    target.remove(tmp_path)
+        return False
 
 
 def run_backup(
@@ -152,6 +184,8 @@ def run_backup(
     stats: DownloadStats,
     stop_event: Event,
     config: Config,
+    *,
+    compact: bool = False,
 ) -> None:
     """Run parallel downloads with mandatory verification on downloads and resume."""
     max_bytes = int(config.max_gb_per_run * 1e9) if config.max_gb_per_run > 0 else 0
@@ -161,77 +195,113 @@ def run_backup(
     display = ProgressDisplay(stats, limiter, config.max_concurrent_downloads)
     downloader = Downloader(dbx, limiter, stats, stop_event, config)
 
-    print_header("Downloading")
-    print()
-    if filters.dry_run:
-        print_warning("DRY RUN MODE - No files will be downloaded")
-    print_info("Content-hash verification enabled for downloads and existing files")
-    print_info(f"Started: {datetime.now().strftime('%H:%M:%S')}")
-    print_info(f"Threads: {config.max_concurrent_downloads}")
-    print()
+    if not compact:
+        print_header("Downloading")
+        if filters.dry_run:
+            print_warning("DRY RUN MODE - No files will be downloaded")
+        print_info("Content-hash verification enabled for downloads and existing files")
+        print_info(f"Started: {datetime.now().strftime('%H:%M:%S')}")
+        print_info(f"Threads: {config.max_concurrent_downloads}")
 
-    print(Colors.HIDE_CURSOR, end="", flush=True)
-    display.start()
+    show_progress = not compact and is_tty()
+    if show_progress:
+        print(Colors.HIDE_CURSOR, end="", flush=True)
+        display.start()
     reserved_bytes = 0
     budget_lock = Lock()
     dest_root = Path(config.dest_root)
 
-    def process_file(entry: "FileMetadata") -> tuple:
+    def process_file(entry: "FileMetadata") -> str:
         nonlocal reserved_bytes
         if stop_event.is_set():
-            return entry, "skip"
+            return "cancelled"
         dest = destination_path(dest_root, entry.path_display)
         require_content_hash(entry.content_hash)
-        if dest.exists():
+        if not entry.rev:
+            raise IntegrityError("Missing Dropbox revision")
+        before = snapshot(dest)
+        if before is not None:
             try:
                 verify_file(dest, entry.size, entry.content_hash, stop_event)
-                stats.increment("files_verified")
-                return entry, "exists"
             except InterruptedError:
-                return entry, "skip"
-            except (OSError, IntegrityError) as error:
-                logger.warning("Local file needs downloading: %s: %s", entry.path_display, error)
+                return "cancelled"
+            except IntegrityError:
+                check_snapshot(dest, before)
+                stats.increment("files_conflicting")
+                logger.warning("Local file differs: %s", entry.path_display)
+                if compact:
+                    reason = "Hash mismatch" if before.st_size == entry.size else "Size mismatch"
+                    print_warning(
+                        f"{Colors.YELLOW}{reason}{Colors.RESET}: {entry.path_display.lstrip('/')}"
+                    )
+            else:
+                check_snapshot(dest, before)
+                stats.increment("files_verified")
+                return "exists"
 
-        # Reserve the whole file before starting, so concurrent workers cannot
-        # exceed the configured budget. Files larger than the remainder are deferred.
+        # Reserve the whole file so concurrent workers cannot exceed the budget.
         with budget_lock:
-            if max_bytes > 0 and reserved_bytes + entry.size > max_bytes:
-                return entry, "limit"
+            if config.max_gb_per_run > 0 and reserved_bytes + entry.size > max_bytes:
+                return "limit"
             reserved_bytes += entry.size
         if filters.dry_run:
-            return entry, "dry"
-        success = downloader.download_file(entry, dest)
-        if not success:
-            with budget_lock:
-                reserved_bytes -= entry.size
-        return entry, "ok" if success else "fail"
+            return "dry"
+        success = False
+        try:
+            target = Destination(dest_root, dest, before)
+            success = downloader.download_file(entry, dest, target)
+            return "ok" if success else "fail"
+        finally:
+            if not success:
+                with budget_lock:
+                    reserved_bytes -= entry.size
 
+    def record(entry: "FileMetadata", result: str) -> None:
+        if result == "exists":
+            stats.increment("files_skipped_exists")
+            stats.increment("bytes_skipped", entry.size)
+        elif result == "ok":
+            stats.increment("files_downloaded")
+            stats.increment("bytes_downloaded", entry.size)
+        elif result == "dry":
+            stats.increment("files_planned")
+            stats.increment("bytes_planned", entry.size)
+        elif result == "limit":
+            stats.increment("files_deferred")
+        elif not stop_event.is_set():
+            stats.increment("files_failed")
+
+    # Keep one extra batch ready. Stop feeding on cancellation but account for
+    # any workers that committed a file while the signal was being delivered.
+    pending: dict[Future[str], FileMetadata] = {}
+    remaining = iter(files)
+    workers = config.max_concurrent_downloads
     try:
-        with ThreadPoolExecutor(max_workers=config.max_concurrent_downloads) as executor:
-            futures = {executor.submit(process_file, f): f for f in files}
-            for future in as_completed(futures):
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            while True:
+                while not stop_event.is_set() and len(pending) < 2 * workers:
+                    entry = next(remaining, None)
+                    if entry is None:
+                        break
+                    pending[executor.submit(process_file, entry)] = entry
+                stats.peak_in_flight = max(stats.peak_in_flight, len(pending))
                 if stop_event.is_set():
-                    for pending in futures:
-                        pending.cancel()
+                    for future in list(pending):
+                        if future.cancel():
+                            del pending[future]
+                if not pending:
                     break
-                try:
-                    entry, result = future.result()
-                    if result == "exists":
-                        stats.increment("files_skipped_exists")
-                        stats.increment("bytes_skipped", entry.size)
-                    elif result == "ok":
-                        stats.increment("files_downloaded")
-                        stats.increment("bytes_downloaded", entry.size)
-                    elif result == "dry":
-                        stats.increment("files_planned")
-                        stats.increment("bytes_planned", entry.size)
-                    elif result == "limit":
-                        stats.increment("files_deferred")
-                    elif result == "fail":
+                done, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=0.2)
+                for future in done:
+                    item = pending.pop(future)
+                    try:
+                        record(item, future.result())
+                    except Exception as error:
+                        logger.error(
+                            "Failed processing %s: %s", item.path_display, type(error).__name__
+                        )
                         stats.increment("files_failed")
-                except Exception as error:
-                    logger.error("Failed processing %s: %s", futures[future].path_display, error)
-                    stats.increment("files_failed")
     finally:
-        display.stop()
-        print(Colors.SHOW_CURSOR, end="", flush=True)
+        if show_progress:
+            display.stop()
+            print(Colors.SHOW_CURSOR, end="", flush=True)

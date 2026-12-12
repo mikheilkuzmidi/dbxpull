@@ -75,3 +75,50 @@ def test_invalid_download_settings_are_rejected(tmp_path, setting, value):
     config = Config(access_token="test", dest_root=str(tmp_path))
     setattr(config, setting, value)
     assert any(setting in error for error in config.validate())
+
+
+@pytest.mark.parametrize("second", ["/first", "/FIRST", "/First"])
+def test_conflicting_paths_across_pages_abort_listing(second):
+    client = Mock()
+    client.files_list_folder.return_value = SimpleNamespace(
+        entries=[metadata(path="/first")], has_more=True, cursor="page2",
+    )
+    client.files_list_folder_continue.return_value = SimpleNamespace(
+        entries=[metadata(path=second)], has_more=False,
+    )
+    with pytest.raises(ScanError, match="Duplicate destination"):
+        scan_dropbox(client, "", FilterOptions(), Config())
+
+
+def test_stuck_pagination_fails_closed():
+    page = SimpleNamespace(entries=[], has_more=True, cursor="same")
+    client = Mock()
+    client.files_list_folder.return_value = page
+    client.files_list_folder_continue.return_value = page
+    with pytest.raises(ScanError, match="cursor"):
+        scan_dropbox(client, "", FilterOptions(), Config())
+    client.files_list_folder_continue.assert_called_once()
+
+
+def test_progress_and_totals_for_filtered_pages(capsys):
+    client = Mock()
+    entries = [metadata(b"1234", f"/test/{i}.txt") for i in range(198)]
+    entries.insert(0, metadata(path="/Pods/file"))
+    entries.insert(1, metadata(path="/file.zip"))
+    client.files_list_folder.return_value = SimpleNamespace(
+        entries=entries, has_more=False,
+    )
+    files, deps, other = scan_dropbox(
+        client, "", FilterOptions(include_extensions={"txt"}), Config(),
+    )
+    assert (len(files), deps, other) == (198, 1, 1)
+    output = capsys.readouterr().out
+    assert "392.00 B" in output and "792.00 B" in output
+
+
+def test_scan_does_not_echo_error_payload():
+    client = Mock()
+    client.files_list_folder.side_effect = RuntimeError("private-token")
+    with pytest.raises(ScanError) as caught:
+        scan_dropbox(client, "", FilterOptions(), Config(max_retries=1))
+    assert "private-token" not in str(caught.value)

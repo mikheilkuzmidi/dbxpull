@@ -124,4 +124,6 @@ log/
 
 # Project-specific
 dbxpull.log
+.dbxpull-env-*
+.env.local-*
 *.part

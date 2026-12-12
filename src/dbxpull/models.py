@@ -48,6 +48,10 @@ class DownloadStats:
     files_failed: int = 0
     files_verified: int = 0
     integrity_failures: int = 0
+    files_conflicting: int = 0
+    copies_saved: int = 0
+    copies_replaced: int = 0
+    peak_in_flight: int = 0
     files_planned: int = 0
     bytes_planned: int = 0
     files_deferred: int = 0

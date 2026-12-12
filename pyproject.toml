@@ -63,6 +63,8 @@ Issues = "https://github.com/mikheilkuzmidi/dbxpull/issues"
 include = [
     "/src",
     "/tests",
+    "/scripts",
+    "/docs/dbxpull.gif",
     "/README.md",
     "/LICENSE",
     "/pyproject.toml",
