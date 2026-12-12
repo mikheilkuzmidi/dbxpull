@@ -506,8 +506,8 @@ def print_summary(
         title, style = "Backup complete", "ok"
 
     elapsed = clock(stats.elapsed_seconds)
-    average = rate(stats.speed_bps) if stats.speed_bps > 0 else "no data transferred"
-    emit(f"  {paint(title, style)}   {paint(f'{elapsed} elapsed · {average} average', 'dim')}")
+    pace = f"{rate(stats.speed_bps)} average" if stats.speed_bps > 0 else "nothing transferred"
+    emit(f"  {paint(title, style)}   {paint(f'{elapsed} elapsed · {pace}', 'dim')}")
     print()
     rows = [("downloaded", stats.files_downloaded, size(stats.bytes_downloaded), "", "dim"),
             ("already there", stats.files_skipped_exists, size(stats.bytes_skipped),
@@ -519,7 +519,7 @@ def print_summary(
             note = f"differ from Dropbox, policy {conflict}"
         elif stats.copies_saved:
             names = getattr(stats, "saved_copies", [])
-            note = (f"kept your version as {names[0].rsplit('/', 1)[-1]}" if len(names) == 1
+            note = (f"kept your version as {names[0].replace(chr(92), '/').rsplit('/', 1)[-1]}" if len(names) == 1
                     else "kept your versions beside the downloads")
         else:
             note = "replaced without a copy"

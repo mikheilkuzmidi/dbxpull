@@ -134,8 +134,8 @@ class Downloader:
                 if saved:
                     self.stats.increment("copies_saved")
                     try:
-                        self.stats.note_copy(str(
-                            Path(saved).resolve().relative_to(Path(self.config.dest_root).resolve())))
+                        self.stats.note_copy(
+                            Path(saved).resolve().relative_to(Path(self.config.dest_root).resolve()).as_posix())
                     except (TypeError, ValueError):
                         self.stats.note_copy(Path(saved).name)
                 elif target.before is not None:
