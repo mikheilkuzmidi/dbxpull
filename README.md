@@ -80,7 +80,7 @@ A different size or hash may reflect a local edit, an update in Dropbox or damag
 | `--conflict keep` (default) | Save the existing bytes beside the original as `name.local-<unique suffix>`, then put the verified Dropbox file at the original path. Allow extra space for the copy. |
 | `--conflict replace` | Deliberately replace the existing file after verification, without saving a copy. |
 
-An identical file is always skipped after verification. The log records saved copy paths. If preservation fails, the original stays in place. dbxpull refuses symlinks in the destination tree and checks for changes to files and directories during transfer. A detected change fails that file. Avoid concurrent writers to the destination. These checks do not lock the filesystem.
+An identical file is always skipped after verification. The log records saved copy paths. If preservation fails, the original stays in place. dbxpull refuses symlinks in the destination tree. For a conflicting file, it hashes the local contents before transfer and checks them again before replacement. If the bytes change, dbxpull leaves the edited file in place and reports a failure, even with `--conflict replace`. Avoid concurrent writers to the destination. These checks do not lock the filesystem.
 
 ## Verification and resume
 

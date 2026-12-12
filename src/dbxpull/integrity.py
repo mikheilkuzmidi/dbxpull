@@ -4,6 +4,7 @@ import hashlib
 import re
 from pathlib import Path
 from threading import Event
+from typing import BinaryIO
 
 BLOCK_SIZE = 4 * 1024 * 1024
 
@@ -25,17 +26,22 @@ def content_hash(path: Path, stop_event: Event | None = None) -> tuple[int, str]
     Dropbox hashes each 4 MiB block, then hashes the concatenated binary
     digests. An empty file has no blocks. This is not ordinary file SHA-256.
     """
+    with path.open("rb") as source:
+        return hash_stream(source, stop_event)
+
+
+def hash_stream(source: BinaryIO, stop_event: Event | None) -> tuple[int, str]:
+    """Compute the Dropbox hash on an already opened regular file."""
     digest = hashlib.sha256()
     size = 0
-    with path.open("rb") as source:
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError("Verification interrupted")
-            block = source.read(BLOCK_SIZE)
-            if not block:
-                break
-            size += len(block)
-            digest.update(hashlib.sha256(block).digest())
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Verification interrupted")
+        block = source.read(BLOCK_SIZE)
+        if not block:
+            break
+        size += len(block)
+        digest.update(hashlib.sha256(block).digest())
     return size, digest.hexdigest()
 
 

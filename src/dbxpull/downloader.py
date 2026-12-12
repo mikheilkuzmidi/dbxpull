@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from dropbox.files import FileMetadata
 
 from .config import Config
-from .destination import Destination, DestinationChanged, check_snapshot, destination_path, snapshot
+from .destination import Destination, DestinationChanged, destination_path, snapshot
 from .display import Colors, ProgressDisplay, print_header, print_info, print_warning
 from .integrity import IntegrityError, require_content_hash, verify_file
 from .models import DownloadStats, FilterOptions
@@ -60,6 +60,9 @@ class Downloader:
             if target is None:
                 target = Destination(Path(self.config.dest_root), dest, snapshot(dest))
             with target.open_parent():
+                if target.before is not None:
+                    # Size mismatches and direct downloads have no resume hash yet.
+                    target.initial_hash(self.stop_event)
                 return self._transfer(entry, target, expected_hash, slot)
         except (OSError, ValueError) as error:
             logger.error("Cannot download %s: %s", entry.path_display, type(error).__name__)
@@ -216,28 +219,25 @@ def run_backup(
         if stop_event.is_set():
             return "cancelled"
         dest = destination_path(dest_root, entry.path_display)
-        require_content_hash(entry.content_hash)
+        expected_hash = require_content_hash(entry.content_hash)
         if not entry.rev:
             raise IntegrityError("Missing Dropbox revision")
         before = snapshot(dest)
+        target = Destination(dest_root, dest, before)
         if before is not None:
             try:
-                verify_file(dest, entry.size, entry.content_hash, stop_event)
+                if before.st_size == entry.size and target.initial_hash(stop_event) == expected_hash:
+                    stats.increment("files_verified")
+                    return "exists"
             except InterruptedError:
                 return "cancelled"
-            except IntegrityError:
-                check_snapshot(dest, before)
-                stats.increment("files_conflicting")
-                logger.warning("Local file differs: %s", entry.path_display)
-                if compact:
-                    reason = "Hash mismatch" if before.st_size == entry.size else "Size mismatch"
-                    print_warning(
-                        f"{Colors.YELLOW}{reason}{Colors.RESET}: {entry.path_display.lstrip('/')}"
-                    )
-            else:
-                check_snapshot(dest, before)
-                stats.increment("files_verified")
-                return "exists"
+            stats.increment("files_conflicting")
+            logger.warning("Local file differs: %s", entry.path_display)
+            if compact:
+                reason = "Hash mismatch" if before.st_size == entry.size else "Size mismatch"
+                print_warning(
+                    f"{Colors.YELLOW}{reason}{Colors.RESET}: {entry.path_display.lstrip('/')}"
+                )
 
         # Reserve the whole file so concurrent workers cannot exceed the budget.
         with budget_lock:
@@ -248,7 +248,6 @@ def run_backup(
             return "dry"
         success = False
         try:
-            target = Destination(dest_root, dest, before)
             success = downloader.download_file(entry, dest, target)
             return "ok" if success else "fail"
         finally:
