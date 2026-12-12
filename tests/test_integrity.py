@@ -3,6 +3,7 @@
 import hashlib
 import os
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
@@ -321,6 +322,85 @@ def test_edit_during_download_is_never_replaced(context, tmp_path, policy, start
     run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
     assert stats.files_failed == 1 and stats.files_verified == 0
     assert dest.read_bytes() == b"new" and list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("policy", ["keep", "replace"])
+@pytest.mark.parametrize("remote", [b"server", b"correct bytes"], ids=["same-size", "other-size"])
+@pytest.mark.parametrize("retry", [False, True], ids=["first", "retry"])
+def test_edit_with_unchanged_metadata_stays_at_destination(
+    context, tmp_path, monkeypatch, policy, remote, retry,
+):
+    """An in-place edit can land in the same filesystem timestamp tick."""
+    _, dbx, stats, stop, config = context
+    config.conflict = policy
+    dest = tmp_path / "item"
+    dest.write_bytes(b"before")
+    before = dest.lstat()
+    lstat = Path.lstat
+
+    def same_tick(path):
+        current = lstat(path)
+        if path == dest and os.path.samestat(before, current) and before.st_size == current.st_size:
+            return before
+        return current
+
+    monkeypatch.setattr(Path, "lstat", same_tick)
+    entry = metadata(remote, path="/item")
+
+    class Edit(Response):
+        def iter_content(self, chunk_size):
+            yield from super().iter_content(chunk_size)
+            dest.write_bytes(b"edited")
+
+    responses = [Edit(b"bad"), Response(remote)] if retry else [Edit(remote)]
+    dbx.files_download.side_effect = [(entry, response) for response in responses]
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+
+    assert dbx.files_download.call_count == len(responses)
+    assert all(response.closed for response in responses)
+    assert dest.read_bytes() == b"edited"
+    assert list(tmp_path.iterdir()) == [dest]
+    assert stats.files_failed == 1
+    assert stats.files_verified == stats.files_downloaded == 0
+    assert stats.copies_saved == stats.copies_replaced == 0
+
+
+@pytest.mark.parametrize("policy", ["keep", "replace"])
+def test_unreadable_local_recheck_aborts_publication(context, tmp_path, monkeypatch, policy):
+    import dbxpull.destination as module
+
+    _, dbx, stats, stop, config = context
+    config.conflict = policy
+    dest = tmp_path / "item"
+    dest.write_bytes(b"local")
+    entry = metadata(b"other", path="/item")
+    dbx.files_download.return_value = entry, Response(b"other")
+    original = module.hash_stream
+
+    def read_local(source, event):
+        if dbx.files_download.called:
+            raise OSError("read failure")
+        return original(source, event)
+
+    monkeypatch.setattr(module, "hash_stream", read_local)
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+    dbx.files_download.assert_called_once()
+    assert stats.files_failed == 1 and stats.files_verified == 0
+    assert dest.read_bytes() == b"local" and list(tmp_path.iterdir()) == [dest]
+
+
+def test_matching_resume_reads_local_bytes_once(context, tmp_path, monkeypatch):
+    import dbxpull.destination as module
+
+    _, dbx, stats, stop, config = context
+    entry = metadata(path="/item")
+    (tmp_path / "item").write_bytes(b"correct bytes")
+    reader = Mock(wraps=module.hash_stream)
+    monkeypatch.setattr(module, "hash_stream", reader)
+    run_backup(dbx, [entry], FilterOptions(), stats, stop, config)
+    reader.assert_called_once()
+    dbx.files_download.assert_not_called()
+    assert stats.files_verified == stats.files_skipped_exists == 1
 
 
 @pytest.mark.parametrize("where", ["directory", "file", "broken"])

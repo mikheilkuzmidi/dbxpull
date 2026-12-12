@@ -9,6 +9,9 @@ import stat
 from collections.abc import Iterator
 from pathlib import Path
 from threading import Event
+from typing import BinaryIO
+
+from .integrity import hash_stream
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +82,13 @@ class Destination:
     def __init__(self, root: Path, path: Path, before: os.stat_result | None):
         self.root = root
         self.path = path
-        self.relative = path.relative_to(root).as_posix()
         self.before = before
+        self._initial_hash: str | None = None
         self.fd: int | None = None
 
     @contextlib.contextmanager
     def open_parent(self) -> Iterator[None]:
+        self.relative = self.path.relative_to(self.root).as_posix()
         destination_path(self.root, self.relative)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.parent = self.path.parent.lstat()
@@ -116,16 +120,39 @@ class Destination:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.name(path), dir_fd=self.fd)
 
+    @contextlib.contextmanager
+    def _open_local(self) -> Iterator[BinaryIO]:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        src = os.open(self.name(self.path), flags, dir_fd=self.fd)
+        with os.fdopen(src, "rb") as source:
+            if self.before is None or not os.path.samestat(self.before, os.fstat(src)):
+                raise DestinationChanged("Local file changed before reading")
+            yield source
+
+    def _local_hash(self, stop: Event) -> str:
+        with self._open_local() as source:
+            size, digest = hash_stream(source, stop)
+        check_snapshot(self.path, self.before)
+        if self.before is None or size != self.before.st_size:
+            raise DestinationChanged("Local file changed while reading")
+        return digest
+
+    def initial_hash(self, stop: Event) -> str:
+        """Keep the original local hash across resume checks and all retries."""
+        if self._initial_hash is None:
+            self._initial_hash = self._local_hash(stop)
+        return self._initial_hash
+
+    def _check_content(self, stop: Event) -> None:
+        # Same-size writes can share a timestamp. Never take a new baseline here.
+        if self._initial_hash is None or self._local_hash(stop) != self._initial_hash:
+            raise DestinationChanged("Local file changed during the download")
+
     def preserve(self, stop: Event) -> Path:
         """Make a separate copy without overwriting any existing sibling."""
         self.check()
         backup = self.path.with_name(f"{self.path.name}.local-{secrets.token_hex(5)}")
-        src = os.open(
-            self.name(self.path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=self.fd
-        )
-        with os.fdopen(src, "rb") as source:
-            if self.before is None or not os.path.samestat(self.before, os.fstat(src)):
-                raise DestinationChanged("Local file changed before preservation")
+        with self._open_local() as source:
             out = self.create(backup)
             try:
                 with os.fdopen(out, "wb") as target:
@@ -136,6 +163,7 @@ class Destination:
                     target.flush()
                     os.fsync(target.fileno())
                 self.check()
+                self._check_content(stop)
             except BaseException:
                 self.remove(backup)
                 raise
@@ -147,9 +175,12 @@ class Destination:
         """A failed publication leaves the original destination untouched."""
         self.check()
         saved = None
-        if self.before is not None and policy != "replace":
-            saved = self.preserve(stop)
-            logger.info("Saved local copy: %s", saved)
+        if self.before is not None:
+            if policy == "replace":
+                self._check_content(stop)
+            else:
+                saved = self.preserve(stop)
+                logger.info("Saved local copy: %s", saved)
         self.check()
         check_snapshot(temp, verified)
         if stop.is_set():
