@@ -1,5 +1,6 @@
 """Command-line interface for dbxpull."""
 
+import contextlib
 import getpass
 import logging
 import os
@@ -118,10 +119,8 @@ def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.D
     dest = config.ensure_dest_exists()
     if not compact:
         free = ""
-        try:
+        with contextlib.suppress(OSError):
             free = f"   {size(shutil.disk_usage(dest).free)} free"
-        except OSError:
-            pass
         print_fact("source", f"Dropbox {config.root_path or '/'}")
         print_fact("destination", f"{tilde(dest)}{free}")
         limit = f"{config.max_gb_per_run:g} GB per run" if config.max_gb_per_run > 0 else "no run limit"
@@ -155,7 +154,7 @@ def validate_and_connect(config: Config, *, compact: bool = False) -> "dropbox.D
             )
 
         account = dbx.users_get_current_account()
-        if compact:
+        if compact or status is None:
             return dbx
         status.done(f"{account.name.display_name} · {account.email}")
         try:

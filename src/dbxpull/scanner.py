@@ -158,6 +158,7 @@ def scan_dropbox(
         print_info(f"Selected {len(files):,} files ({size(total_size)})")
         return files, skip_dependency, skip_other
 
+    assert status is not None  # set whenever the output is not compact
     status.done(count(total_scanned, "file"))
     print_fact("selected", f"{count(len(files), 'file')} · {size(total_size)}")
     skipped = []

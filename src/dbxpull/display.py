@@ -17,9 +17,10 @@ import signal
 import sys
 import time
 import unicodedata
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from threading import Event, Lock, Thread
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any
 
 from .utils import is_tty
 
@@ -130,7 +131,7 @@ def clip_path(path: str, limit: int) -> str:
     return f"{kept}…/{name}"
 
 
-def tilde(path) -> str:
+def tilde(path: str | os.PathLike[str]) -> str:
     text = str(path)
     home = os.path.expanduser("~")
     if home and home != "/" and (text == home or text.startswith(home + os.sep)):
@@ -274,7 +275,7 @@ def interactive() -> bool:
 
 
 @contextmanager
-def _keys():
+def _keys() -> Iterator[int]:
     import termios
     import tty
 
@@ -434,7 +435,7 @@ def ask_choice(question: str, choices: list[str], default: int = 0) -> int:
         print_warning(f"Enter a number from 1 to {len(choices)}.")
 
 
-def ask_text(question: str, parse: Callable[[str], object], *, example: str = ""):
+def ask_text(question: str, parse: Callable[[str], Any], *, example: str = "") -> Any:
     """Ask for a value. Blank means none. Invalid input is explained and asked again."""
     while True:
         prompt = _question(question)
@@ -456,7 +457,7 @@ def ask_text(question: str, parse: Callable[[str], object], *, example: str = ""
 # Summary
 
 
-def _rows(rows: list[tuple]) -> None:
+def _rows(rows: list[tuple[str, int | None, str, str, str]]) -> None:
     """Rows of label, file count, size and note, with every column aligned."""
     digits = max((len(f"{r[1]:,}") for r in rows if r[1] is not None), default=1)
     for label, files, amount, note, style in rows:
@@ -469,7 +470,7 @@ def _rows(rows: list[tuple]) -> None:
 
 
 def print_summary(
-    stats: "DownloadStats", interrupted: bool = False, dry_run: bool = False,
+    stats: DownloadStats, interrupted: bool = False, dry_run: bool = False,
     *, compact: bool = False, conflict: str = "keep",
 ) -> None:
     """Print the backup summary."""
@@ -509,7 +510,8 @@ def print_summary(
     pace = f"{rate(stats.speed_bps)} average" if stats.speed_bps > 0 else "nothing transferred"
     emit(f"  {paint(title, style)}   {paint(f'{elapsed} elapsed · {pace}', 'dim')}")
     print()
-    rows = [("downloaded", stats.files_downloaded, size(stats.bytes_downloaded), "", "dim"),
+    rows: list[tuple[str, int | None, str, str, str]] = [
+            ("downloaded", stats.files_downloaded, size(stats.bytes_downloaded), "", "dim"),
             ("already there", stats.files_skipped_exists, size(stats.bytes_skipped),
              "matched Dropbox, not downloaded again", "dim")]
     if dry_run:
@@ -570,7 +572,7 @@ class ProgressDisplay:
 
     REFRESH_INTERVAL = 0.25
 
-    def __init__(self, stats: "DownloadStats", rate_limiter: "AdaptiveRateLimiter",
+    def __init__(self, stats: DownloadStats, rate_limiter: AdaptiveRateLimiter,
                  max_slots: int = 6, *, dry_run: bool = False):
         self.stats = stats
         self.rate_limiter = rate_limiter
@@ -586,7 +588,7 @@ class ProgressDisplay:
         self.speed = 0.0
         self.last: tuple[float, int] | None = None
         self.started = time.monotonic()
-        self._previous_winch = None
+        self._previous_winch: Any = None
 
     def start(self) -> None:
         self.running = True

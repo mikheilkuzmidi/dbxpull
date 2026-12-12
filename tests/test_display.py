@@ -103,14 +103,14 @@ def run_in_pty(script, env_extra=None, cols=90, rows=24):
     import termios
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     code = (
-        "import sys; sys.path.insert(0, %r)\n"
+        f"import sys; sys.path.insert(0, {str(ROOT / 'src')!r})\n"
         "from dbxpull import display\n"
         "try:\n"
         "    a = display.ask_yes_no('Skip build folders', True)\n"
         "    b = display.ask_choice('Local edits', ['Keep a copy', 'Replace'])\n"
         "    print('RESULT', a, b)\n"
         "except display.Cancelled:\n"
-        "    print('CANCELLED')\n" % str(ROOT / "src")
+        "    print('CANCELLED')\n"
     )
     proc = subprocess.Popen([sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave,
                             env={**os.environ, "TERM": "xterm-256color", **(env_extra or {})})
