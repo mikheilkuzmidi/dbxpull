@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
 
+from . import __version__
 from .config import Config, save_credentials
 
 if TYPE_CHECKING:
@@ -468,6 +469,8 @@ def cli_main() -> int:
         prog="dbxpull",
         description="Pull a whole Dropbox account down to a local or external drive, in parallel",
     )
+    parser.add_argument("-v", "--version", action="version", version=__version__,
+                        help="Print the installed version and exit")
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
     # Auth command

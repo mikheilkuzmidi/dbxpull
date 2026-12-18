@@ -69,7 +69,7 @@ class Colors:
 Colors.init()
 
 _STYLES = {
-    "bold": "1", "dim": "2", "accent": "34", "strong": "1;34",
+    "bold": "1", "dim": "2", "accent": "36", "strong": "1;36",
     "ok": "32", "warn": "33", "error": "31",
 }
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")

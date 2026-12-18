@@ -27,6 +27,10 @@ uv tool install git+https://github.com/mikheilkuzmidi/dbxpull.git
 
 Run `dbxpull --help` to check your installation. For an editable checkout, see [Development and tests](#development-and-tests).
 
+### Terminal controls
+
+Use `dbxpull --help` (`-h`) for usage and `dbxpull --version` (`-v`) for the bare version number. Both work without opening a session or scanning files. The interactive display inherits the terminal background, with cyan for focus, green for success and yellow for warnings. Set `NO_COLOR=1` to turn off colour.
+
 ## Setup
 
 1. Create a scoped app in the [Dropbox App Console](https://www.dropbox.com/developers/apps). Choose **Full Dropbox** to read the entire account.

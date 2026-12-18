@@ -10,7 +10,7 @@ Features:
 - Dropbox content-hash verification of downloaded and existing files
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 __author__ = "Mikheil Kuzmidi"
 __email__ = ""
 
